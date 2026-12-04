@@ -222,26 +222,42 @@ def _materials_from_mesh(mesh):
     return result
 
 
-def _textures_from_world():
-    """遍历当前编辑关卡的所有 Actor，经网格组件、贴花组件与材质收集贴图。"""
+def _selected_level_actors():
+    """取关卡中选中的物体（视口或大纲），与内容浏览器选区互不影响。"""
+    try:
+        subsystem = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        return list(subsystem.get_selected_level_actors())
+    except Exception:
+        try:
+            return list(unreal.EditorLevelLibrary.get_selected_level_actors())
+        except Exception:
+            return []
+
+
+def _textures_from_actors(actors, progress=False):
+    """展开 Actor 的网格组件、贴花组件与材质，返回 [(texture, source_label)]。"""
     found = []
     seen = set()
 
-    def take(material):
+    def take(material, label):
         if material is None:
             return
         for tex in _textures_from_material(material):
             path = _package_path(tex)
-            if path not in seen:
-                seen.add(path)
-                found.append(tex)
+            if path in seen:
+                continue
+            seen.add(path)
+            found.append((tex, label))
 
-    actors = _all_level_actors()
-    unreal.log("[NibsTS] 当前关卡扫描：共 %d 个 Actor" % len(actors))
-
+    total = len(actors)
     for index, actor in enumerate(actors, start=1):
-        if index % 200 == 0:
-            unreal.log("[NibsTS] 当前关卡扫描进度 %d / %d" % (index, len(actors)))
+        if progress and index % 200 == 0:
+            unreal.log("[NibsTS] 扫描进度 %d / %d" % (index, total))
+
+        try:
+            label = "Actor:%s" % actor.get_actor_label()
+        except Exception:
+            label = "Actor"
 
         try:
             components = actor.get_components_by_class(unreal.MeshComponent)
@@ -251,7 +267,7 @@ def _textures_from_world():
         for component in components:
             try:
                 for material in component.get_editor_property("override_materials"):
-                    take(material)
+                    take(material, label)
             except Exception:
                 pass
 
@@ -265,30 +281,37 @@ def _textures_from_world():
                     break
             if mesh is not None:
                 for material in _materials_from_mesh(mesh):
-                    take(material)
+                    take(material, label)
 
         try:
             for decal in actor.get_components_by_class(unreal.DecalComponent):
-                take(decal.get_editor_property("decal_material"))
+                take(decal.get_editor_property("decal_material"), label)
         except Exception:
             pass
 
     return found
 
 
+def _textures_from_world():
+    """遍历当前编辑关卡的整关 Actor。"""
+    actors = _all_level_actors()
+    unreal.log("[NibsTS] 当前关卡扫描：共 %d 个 Actor" % len(actors))
+    return _textures_from_actors(actors, progress=True)
+
+
 def _collect_targets(mode="selection"):
     """收集待审计贴图，返回 [(texture, source_label)]。
 
     mode = "level"     扫描当前打开的关卡，忽略内容浏览器选区
-    mode = "selection" 只处理内容浏览器选中的资产，不扫描场景
+    mode = "selection" 只处理选中内容：关卡物体、贴图、材质、文件夹
     """
     if mode == "level":
-        textures = _textures_from_world()
-        return [(tex, "当前关卡") for tex in textures], {}
+        return _textures_from_world(), {}
 
     assets = list(unreal.EditorUtilityLibrary.get_selected_assets())
+    actors = _selected_level_actors()
 
-    if not assets:
+    if not assets and not actors:
         folders = list(unreal.EditorUtilityLibrary.get_selected_folder_paths())
         if len(folders) == 1:
             folder_assets = unreal.EditorAssetLibrary.list_assets(folders[0], recursive=True, include_folder=False)
@@ -310,6 +333,11 @@ def _collect_targets(mode="selection"):
             return
         seen.add(path)
         targets.append((tex, source))
+
+    if actors:
+        unreal.log("[NibsTS] 选区包含 %d 个关卡物体，按组件展开" % len(actors))
+        for tex, label in _textures_from_actors(actors, progress=True):
+            add(tex, label)
 
     for asset in assets:
         class_name = asset.get_class().get_name()
@@ -429,9 +457,19 @@ def _write_csv(csv_path, rows):
             writer.writerow(row)
 
 
+def _log_streaming_state():
+    """提示全局流送开关，避免改完属性却因全局关闭而不生效。"""
+    try:
+        value = unreal.SystemLibrary.get_console_variable_int_value("r.TextureStreaming")
+        unreal.log("[NibsTS] r.TextureStreaming = %d（0 表示全局关闭流送）" % value)
+    except Exception:
+        pass
+
+
 def run_audit(csv_path=None, mode="selection"):
     """按指定范围输出 CSV 审计报告，不修改资产。mode 取值 level / selection。"""
     label = MODE_LABELS.get(mode, mode)
+    _log_streaming_state()
     targets, skipped = _collect_targets(mode)
     if not targets:
         if mode == "level":
@@ -464,6 +502,8 @@ def run_audit(csv_path=None, mode="selection"):
         unreal.log("[NibsTS]   %s = %d" % (plan, counts[plan]))
     if counts.get("APPLY", 0) > 0:
         unreal.log("[NibsTS] 下一步：打开报告，在 approve 列对需要改动的行填 1，再执行 apply。")
+    else:
+        unreal.log("[NibsTS] 结论：本范围无需改动，贴图要么已可流送，要么不满足流送条件。")
     return csv_path
 
 

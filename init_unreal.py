@@ -20,8 +20,8 @@ ENTRIES = [
     ),
     (
         "NibsTextureStreamAuditSelection",
-        "2. 审计选中资产",
-        "只扫描内容浏览器中选中的贴图 / 材质 / 文件夹，不碰场景，输出 CSV",
+        "2. 审计选中资产 / 关卡物体",
+        "扫描选中的关卡物体（视口或大纲选中）、贴图、材质、文件夹，输出 CSV，不碰其他内容",
         RELOAD + "_ts.run_audit(mode='selection')",
     ),
     (
