@@ -897,6 +897,43 @@ def run_profile_revert():
     unreal.log("[NibsTS] 已按备份还原设备档：%s" % latest)
 
 
+def _editor_world():
+    try:
+        return unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    except Exception:
+        try:
+            return unreal.EditorLevelLibrary.get_editor_world()
+        except Exception:
+            return None
+
+
+def run_apply_to_session():
+    """把设备档 CVar 应用到当前编辑器会话，便于在 PC 上验证池行为（不改任何文件）。"""
+    world = _editor_world()
+    unreal.log("[NibsTS] 应用设备档 CVar 到当前会话：")
+    for name, value in PROFILE_CVARS:
+        command = "%s %s" % (name, value)
+        try:
+            unreal.SystemLibrary.execute_console_command(world, command)
+            unreal.log("[NibsTS]   已执行 %s" % command)
+        except Exception as exc:
+            unreal.log_warning("[NibsTS]   执行失败 %s：%s" % (command, exc))
+
+    for name, expected in PROFILE_CVARS:
+        try:
+            actual = unreal.SystemLibrary.get_console_variable_int_value(name)
+        except Exception:
+            continue
+        state = "已生效" if str(actual) == str(expected) else "未生效"
+        unreal.log("[NibsTS]   校验 %s = %s（目标 %s，%s）" % (name, actual, expected, state))
+
+    unreal.log(
+        "[NibsTS] 说明：以上只影响当前会话的 CVar。纹理组的 MaxLODSize 与移动端渲染路径"
+        "不通过脚本生效，需在 Device Profiles 面板 Set as Preview Device Profile，"
+        "或用 Play 下拉的 Mobile Preview 查看。"
+    )
+
+
 def open_output_dir():
     directory = _output_dir()
     unreal.log("[NibsTS] 输出目录：%s" % directory)
@@ -928,6 +965,8 @@ def main(argv):
         run_profile_apply()
     elif mode == "profile_revert":
         run_profile_revert()
+    elif mode == "session_apply":
+        run_apply_to_session()
     else:
         unreal.log_error(
             "[NibsTS] 未知模式：%s（可用：audit_level / audit / apply / revert / revert_preview / open / profile_audit / profile_apply / profile_revert）" % mode

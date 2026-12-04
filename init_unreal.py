@@ -66,6 +66,12 @@ ENTRIES = [
         "移除本工具写入的段落；有备份时按最新备份整份还原",
         RELOAD + "_ts.run_profile_revert()",
     ),
+    (
+        "NibsTextureStreamSessionApply",
+        "10. 应用到当前会话（PC 验证池）",
+        "把设备档 CVar 立即应用到当前编辑器会话，便于在 PC 上验证流送池；不改任何文件",
+        RELOAD + "_ts.run_apply_to_session()",
+    ),
 ]
 
 
