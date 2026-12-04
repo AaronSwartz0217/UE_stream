@@ -6,6 +6,9 @@
     apply          —— 读取人工确认过的 CSV，只对 approve 列标记为 1 的行写入资产属性。
     revert         —— 按变更日志把字段还原为改前值，撤销最近一次 apply。
     revert_preview —— 只打印将要还原的内容，不写资产。
+    profile_audit  —— 只读：显示设备档（DefaultDeviceProfiles.ini）现状与目标口径。
+    profile_apply  —— 写入 Android 组的 MaxLODSize 覆盖，写入前备份整份文件。
+    profile_revert —— 移除本工具写入的段落，或按最新备份整份还原。
 
 用法（编辑器 Output Log / Python 命令行）：
     py "D:/nibs/Content/Python/NibsTools/texture_stream.py" audit_level
@@ -759,6 +762,122 @@ def run_revert(changelog_path=None, dry_run=False):
         unreal.log("[NibsTS] 回退日志：%s" % output)
 
 
+PROFILE_MARKER_BEGIN = "; >>> NIBS-T03 BEGIN"
+PROFILE_MARKER_END = "; <<< NIBS-T03 END"
+
+# 90Hz 目标下的初始口径：只降 mip 上限，池大小保持引擎自动，便于单独观察降 mip 的效果
+PROFILE_GROUPS = [
+    ("TEXTUREGROUP_World", 2048),
+    ("TEXTUREGROUP_WorldNormalMap", 1024),
+    ("TEXTUREGROUP_WorldSpecular", 1024),
+    ("TEXTUREGROUP_Character", 1024),
+    ("TEXTUREGROUP_Effects", 512),
+    ("TEXTUREGROUP_Skybox", 2048),
+]
+
+
+def _profile_path():
+    config_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_config_dir())
+    return os.path.normpath(os.path.join(config_dir, "DefaultDeviceProfiles.ini"))
+
+
+def _build_profile_block():
+    lines = [PROFILE_MARKER_BEGIN, "[Android DeviceProfile]"]
+    for group, max_lod in PROFILE_GROUPS:
+        lines.append(
+            "+TextureLODGroups=(Group=%s,MinLODSize=1,MaxLODSize=%d,LODBias=0,"
+            "MinMagFilter=aniso,MipFilter=point,MipGenSettings=TMGS_SimpleAverage)" % (group, max_lod)
+        )
+    lines.append(PROFILE_MARKER_END)
+    return "\n".join(lines) + "\n"
+
+
+def _strip_profile_block(text):
+    begin = text.find(PROFILE_MARKER_BEGIN)
+    if begin < 0:
+        return text
+    end = text.find(PROFILE_MARKER_END, begin)
+    if end < 0:
+        return text[:begin]
+    return text[:begin] + text[end + len(PROFILE_MARKER_END):].lstrip("\r\n")
+
+
+def _read_text(path):
+    if not os.path.isfile(path):
+        return ""
+    with open(path, "r", encoding="utf-8") as stream:
+        return stream.read()
+
+
+def run_profile_audit():
+    """只读：显示设备档现状与本工具的目标口径。"""
+    path = _profile_path()
+    text = _read_text(path)
+    unreal.log("[NibsTS] 设备档：%s（%s）" % (path, "存在" if os.path.isfile(path) else "不存在"))
+    if PROFILE_MARKER_BEGIN not in text:
+        unreal.log("[NibsTS] 未写入流送上限：所有组继承引擎默认 MaxLODSize=16384，等于不限制")
+    else:
+        start = text.find(PROFILE_MARKER_BEGIN)
+        end = text.find(PROFILE_MARKER_END, start)
+        for line in text[start:end].splitlines():
+            if line.startswith("+TextureLODGroups"):
+                unreal.log("[NibsTS]   %s" % line)
+    unreal.log(
+        "[NibsTS] 目标口径：%s"
+        % "，".join("%s=%d" % (group.replace("TEXTUREGROUP_", ""), lod) for group, lod in PROFILE_GROUPS)
+    )
+
+
+def run_profile_apply():
+    """写入设备档的 [Android DeviceProfile] 流送上限，写入前备份整份文件。"""
+    path = _profile_path()
+    original = _read_text(path)
+    backup = os.path.join(_output_dir(), "profile_backup_%s.ini" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+    with open(backup, "w", encoding="utf-8") as stream:
+        stream.write(original)
+
+    base = _strip_profile_block(original)
+    if base.strip():
+        base = base.rstrip("\r\n") + "\n\n"
+    directory = os.path.dirname(path)
+    if not os.path.isdir(directory):
+        os.makedirs(directory)
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(base + _build_profile_block())
+
+    unreal.log("[NibsTS] 已写入设备档：%s" % path)
+    unreal.log("[NibsTS] 备份：%s" % backup)
+    unreal.log("[NibsTS] 生效范围：cook 后的 Android 包；编辑器预览需切换 Preview Device Profile。")
+
+
+def run_profile_revert():
+    """移除本工具写入的段落；有备份时按最新备份整份还原。"""
+    path = _profile_path()
+    directory = _output_dir()
+    candidates = sorted(
+        os.path.join(directory, name)
+        for name in os.listdir(directory)
+        if name.startswith("profile_backup_") and name.endswith(".ini")
+    )
+
+    if not candidates:
+        text = _read_text(path)
+        if PROFILE_MARKER_BEGIN not in text:
+            unreal.log_warning("[NibsTS] 无备份，且设备档里没有 NIBS-T03 段落，无需回退。")
+            return
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(_strip_profile_block(text))
+        unreal.log("[NibsTS] 已移除设备档中的 NIBS-T03 段落（无备份，其余内容保持原样）。")
+        return
+
+    latest = candidates[-1]
+    with open(latest, "r", encoding="utf-8") as stream:
+        content = stream.read()
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(content)
+    unreal.log("[NibsTS] 已按备份还原设备档：%s" % latest)
+
+
 def open_output_dir():
     directory = _output_dir()
     unreal.log("[NibsTS] 输出目录：%s" % directory)
@@ -784,9 +903,15 @@ def main(argv):
         run_revert(target, dry_run=True)
     elif mode == "open":
         open_output_dir()
+    elif mode == "profile_audit":
+        run_profile_audit()
+    elif mode == "profile_apply":
+        run_profile_apply()
+    elif mode == "profile_revert":
+        run_profile_revert()
     else:
         unreal.log_error(
-            "[NibsTS] 未知模式：%s（可用：audit_level / audit / apply / revert / revert_preview / open）" % mode
+            "[NibsTS] 未知模式：%s（可用：audit_level / audit / apply / revert / revert_preview / open / profile_audit / profile_apply / profile_revert）" % mode
         )
 
 

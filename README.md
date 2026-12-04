@@ -33,6 +33,9 @@ NibsTools/texture_stream.py   工具主体：审计 / 应用 / 回退
 | 4 | 打开输出目录 | 否 |
 | 5 | 回退：预览 | 否 |
 | 6 | 回退：执行 | 是（还原） |
+| 7 | 设备档：预览流送上限 | 否 |
+| 8 | 设备档：写入流送上限 | 是（改配置） |
+| 9 | 设备档：回退 | 是（还原） |
 
 命令行等价：
 
@@ -63,6 +66,26 @@ py "D:/nibs/Content/Python/NibsTools/texture_stream.py" open
 | 8 | 其余 | `APPLY` |
 
 `APPLY` 动作：`NeverStream` 置 false；法线族且当前组为 World 时，`LODGroup` 改为 WorldNormalMap。
+
+## 设备档（第三道闸门）
+
+资产侧的 `NeverStream` 只决定「能不能流送」，每组允许多大由设备档决定。工程原本没有 `Config/DefaultDeviceProfiles.ini`，所有组继承引擎默认 `MaxLODSize=16384`，等于不限制。
+
+菜单 8 写入的内容（标记段落，可安全移除）：
+
+```ini
+; >>> NIBS-T03 BEGIN
+[Android DeviceProfile]
++TextureLODGroups=(Group=TEXTUREGROUP_World,MinLODSize=1,MaxLODSize=2048,...)
++TextureLODGroups=(Group=TEXTUREGROUP_WorldNormalMap,MinLODSize=1,MaxLODSize=1024,...)
+...
+; <<< NIBS-T03 END
+```
+
+- 写入前把整份文件备份到 `Saved/NibsTextureStream/profile_backup_<时间戳>.ini`。
+- 菜单 9 优先按最新备份整份还原；没有备份时只移除标记段落，其余内容保持原样。
+- 只降 `MaxLODSize`，不设 `r.Streaming.PoolSize`，便于单独观察降 mip 的效果。
+- 生效范围是 cook 后的 Android 包；编辑器预览需切换 Preview Device Profile。
 
 ## 产物
 

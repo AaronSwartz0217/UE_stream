@@ -48,6 +48,24 @@ ENTRIES = [
         "按最近一次变更日志把 NeverStream 与 LODGroup 还原为改前值，并写入回退日志",
         RELOAD + "_ts.run_revert()",
     ),
+    (
+        "NibsTextureStreamProfileAudit",
+        "7. 设备档：预览流送上限",
+        "显示 DefaultDeviceProfiles.ini 现状与本工具的目标 MaxLODSize 口径，不修改文件",
+        RELOAD + "_ts.run_profile_audit()",
+    ),
+    (
+        "NibsTextureStreamProfileApply",
+        "8. 设备档：写入流送上限（改配置）",
+        "向 Config/DefaultDeviceProfiles.ini 写入 Android 组的 MaxLODSize 覆盖，写入前自动备份",
+        RELOAD + "_ts.run_profile_apply()",
+    ),
+    (
+        "NibsTextureStreamProfileRevert",
+        "9. 设备档：回退",
+        "移除本工具写入的段落；有备份时按最新备份整份还原",
+        RELOAD + "_ts.run_profile_revert()",
+    ),
 ]
 
 
