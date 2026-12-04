@@ -374,12 +374,12 @@ def _evaluate(path, lod_key, mip_key, comp_key, sx, sy, never_stream, is_vt, for
         return "SKIP_VT", "", "已开启 VirtualTextureStreaming", streams_now
     if lod_key in PROTECTED_GROUPS:
         return "SKIP_PROTECTED", "", "LOD 组 %s 不允许流送或不应改动" % lod_key, streams_now
-    if mip_key == "TMGSNOMIPMAPS":
-        return "SKIP_NO_MIP", "", "MipGenSettings = TMGS_NoMipmaps，没有 mip 无法流送", streams_now
-    if not pow2 and not forced_pow2:
-        return "SKIP_NOT_POW2", "", "源图非 2 的幂且未设置 PowerOfTwoMode", streams_now
     if min(sx, sy) < MIN_STREAM_SIZE:
         return "SKIP_SMALL", "", "尺寸 %dx%d 小于 %d，流送无收益" % (sx, sy, MIN_STREAM_SIZE), streams_now
+    if mip_key == "TMGSNOMIPMAPS":
+        return "FIX_MIP", "", "MipGenSettings = TMGS_NoMipmaps，无 mip 无法流送；apply 改为 TMGS_FromTextureGroup（会重编贴图）", streams_now
+    if not pow2 and not forced_pow2:
+        return "FIX_POW2", "", "源图 %dx%d 非 2 的幂；apply 设 PowerOfTwoMode = PadToPowerOfTwo（会重编贴图并改变像素排布）" % (sx, sy), streams_now
 
     target = ""
     if comp_key.startswith("TCNORMALMAP") and lod_key == "TEXTUREGROUPWORLD":
@@ -503,8 +503,12 @@ def run_audit(csv_path=None, mode="selection"):
     unreal.log("[NibsTS] 审计完成，报告：%s" % csv_path)
     for plan in sorted(counts):
         unreal.log("[NibsTS]   %s = %d" % (plan, counts[plan]))
-    if counts.get("APPLY", 0) > 0:
+    actionable = (
+        counts.get("APPLY", 0) + counts.get("FIX_MIP", 0) + counts.get("FIX_POW2", 0)
+    )
+    if actionable > 0:
         unreal.log("[NibsTS] 下一步：打开报告，在 approve 列对需要改动的行填 1，再执行 apply。")
+        unreal.log("[NibsTS] 注意：FIX_MIP / FIX_POW2 会重编贴图，改变 mip 或像素排布，可能影响外观。")
     else:
         unreal.log("[NibsTS] 结论：本范围无需改动，贴图要么已可流送，要么不满足流送条件。")
     return csv_path
@@ -569,6 +573,29 @@ def run_apply(csv_path=None):
                 if bool(asset.get_editor_property("never_stream")):
                     asset.set_editor_property("never_stream", False)
                     records.append(("NeverStream", 1, 0))
+
+                plan = str(row.get("plan", "")).strip().upper()
+                if plan == "FIX_MIP":
+                    current_mip = _enum_key(asset.get_editor_property("mip_gen_settings"))
+                    target_mip = _enum_member(
+                        unreal.TextureMipGenSettings, ["TMGS_FromTextureGroup", "TMGS_FROMTEXTUREGROUP"]
+                    )
+                    if target_mip is None:
+                        raise RuntimeError("无法解析 TextureMipGenSettings 枚举")
+                    if current_mip != "TMGSFROMTEXTUREGROUP":
+                        asset.set_editor_property("mip_gen_settings", target_mip)
+                        records.append(("MipGenSettings", current_mip, "TMGSFROMTEXTUREGROUP"))
+                elif plan == "FIX_POW2":
+                    current_p2 = _enum_key(asset.get_editor_property("power_of_two_mode"))
+                    target_p2 = _enum_member(
+                        unreal.TexturePowerOfTwoSetting,
+                        ["PAD_TO_POWER_OF_TWO", "PADTOPOWEROFTWO", "TEXTUREPOWEROFTWOSETTING_PADTOPOWEROFTWOMODE"],
+                    )
+                    if target_p2 is None:
+                        raise RuntimeError("无法解析 TexturePowerOfTwoSetting 枚举")
+                    if "NONE" in current_p2:
+                        asset.set_editor_property("power_of_two_mode", target_p2)
+                        records.append(("PowerOfTwoMode", current_p2, "PAD_TO_POWER_OF_TWO"))
 
                 target_key = "".join(
                     ch for ch in str(row.get("target_lod_group", "")).strip().upper() if ch.isalnum()

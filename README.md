@@ -59,13 +59,15 @@ py "D:/nibs/Content/Python/NibsTools/texture_stream.py" open
 | 1 | 路径不在 `/Game/` | `SKIP_ENGINE` |
 | 2 | 已启用 VirtualTextureStreaming | `SKIP_VT` |
 | 3 | LODGroup 属 UI / Lightmap / Shadowmap / RenderTarget 等 | `SKIP_PROTECTED` |
-| 4 | `MipGenSettings = TMGS_NoMipmaps` | `SKIP_NO_MIP` |
-| 5 | 源图非 2 的幂且未设 PowerOfTwoMode | `SKIP_NOT_POW2` |
+| 4 | `MipGenSettings = TMGS_NoMipmaps` | `FIX_MIP`（apply 改为 TMGS_FromTextureGroup） |
+| 5 | 源图非 2 的幂且未设 PowerOfTwoMode | `FIX_POW2`（apply 设 PadToPowerOfTwo） |
 | 6 | 短边小于 256 | `SKIP_SMALL` |
 | 7 | 已可流送且无需归组 | `SKIP_NOOP` |
 | 8 | 其余 | `APPLY` |
 
 `APPLY` 动作：`NeverStream` 置 false；法线族且当前组为 World 时，`LODGroup` 改为 WorldNormalMap。
+
+`FIX_MIP` / `FIX_POW2` 属于修复类动作，勾 `approve=1` 后才会执行，执行时**会重编贴图**：前者生成 mip 链（远景变糊），后者按 2 的幂补齐像素（可能改变平铺与外框）。这两项会让原本无法流送的贴图变成可流送。
 
 ## 设备档（第三道闸门）
 
