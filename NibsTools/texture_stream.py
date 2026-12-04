@@ -108,7 +108,9 @@ def _texture_group_members():
 
 
 def _output_dir():
-    path = os.path.join(unreal.Paths.project_saved_dir(), OUTPUT_DIR_NAME)
+    # project_saved_dir() 给的是相对路径，os.startfile 与外部调用都需要绝对路径
+    base = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
+    path = os.path.normpath(os.path.join(base, OUTPUT_DIR_NAME))
     if not os.path.isdir(path):
         os.makedirs(path)
     return path
@@ -723,7 +725,7 @@ def open_output_dir():
     try:
         os.startfile(directory)
     except Exception as exc:
-        unreal.log_warning("[NibsTS] 无法打开目录：%s" % exc)
+        unreal.log_warning("[NibsTS] 打开目录失败：%s（可手动访问上述路径）" % exc)
 
 
 def main(argv):
