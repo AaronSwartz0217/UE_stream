@@ -79,12 +79,15 @@ py "D:/nibs/Content/Python/NibsTools/texture_stream.py" open
 +TextureLODGroups=(Group=TEXTUREGROUP_World,MinLODSize=1,MaxLODSize=2048,...)
 +TextureLODGroups=(Group=TEXTUREGROUP_WorldNormalMap,MinLODSize=1,MaxLODSize=1024,...)
 ...
++CVars=r.TextureStreaming=1
++CVars=r.Streaming.PoolSize=512
++CVars=r.Streaming.LimitPoolSizeToVRAM=1
 ; <<< NIBS-T03 END
 ```
 
 - 写入前把整份文件备份到 `Saved/NibsTextureStream/profile_backup_<时间戳>.ini`。
 - 菜单 9 优先按最新备份整份还原；没有备份时只移除标记段落，其余内容保持原样。
-- 只降 `MaxLODSize`，不设 `r.Streaming.PoolSize`，便于单独观察降 mip 的效果。
+- 同时写入三项 CVar：`r.TextureStreaming=1`、`r.Streaming.PoolSize=512`、`r.Streaming.LimitPoolSizeToVRAM=1`，让流送池在有上限的前提下正常工作。
 - 生效范围是 cook 后的 Android 包；编辑器预览需切换 Preview Device Profile。
 
 ## 产物

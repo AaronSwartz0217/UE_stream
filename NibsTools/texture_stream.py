@@ -775,6 +775,13 @@ PROFILE_GROUPS = [
     ("TEXTUREGROUP_Skybox", 2048),
 ]
 
+# 流送池：Quest 3 为 8GB 统一内存，512MB 为保守值；LimitPoolSizeToVRAM 防止超出实际可用显存
+PROFILE_CVARS = [
+    ("r.TextureStreaming", 1),
+    ("r.Streaming.PoolSize", 512),
+    ("r.Streaming.LimitPoolSizeToVRAM", 1),
+]
+
 
 def _profile_path():
     config_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_config_dir())
@@ -788,6 +795,8 @@ def _build_profile_block():
             "+TextureLODGroups=(Group=%s,MinLODSize=1,MaxLODSize=%d,LODBias=0,"
             "MinMagFilter=aniso,MipFilter=point,MipGenSettings=TMGS_SimpleAverage)" % (group, max_lod)
         )
+    for name, value in PROFILE_CVARS:
+        lines.append("+CVars=%s=%s" % (name, value))
     lines.append(PROFILE_MARKER_END)
     return "\n".join(lines) + "\n"
 
@@ -820,12 +829,13 @@ def run_profile_audit():
         start = text.find(PROFILE_MARKER_BEGIN)
         end = text.find(PROFILE_MARKER_END, start)
         for line in text[start:end].splitlines():
-            if line.startswith("+TextureLODGroups"):
+            if line.startswith("+TextureLODGroups") or line.startswith("+CVars"):
                 unreal.log("[NibsTS]   %s" % line)
     unreal.log(
         "[NibsTS] 目标口径：%s"
         % "，".join("%s=%d" % (group.replace("TEXTUREGROUP_", ""), lod) for group, lod in PROFILE_GROUPS)
     )
+    unreal.log("[NibsTS] 流送池口径：%s" % "，".join("%s=%s" % item for item in PROFILE_CVARS))
 
 
 def run_profile_apply():
