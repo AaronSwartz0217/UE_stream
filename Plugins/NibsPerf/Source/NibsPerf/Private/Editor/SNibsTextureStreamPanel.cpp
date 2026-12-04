@@ -3,12 +3,14 @@
 #if WITH_EDITOR
 
 #include "Editor/NibsTextureStreamScanner.h"
+#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "NibsPerfLog.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SSeparator.h"
@@ -143,6 +145,15 @@ void SNibsTextureStreamPanel::Construct(const FArguments& InArgs)
 	StatusMessage = TEXT(
 		"先点「检测当前关卡」或「检测选中内容」。列表只显示可处理的贴图，勾选后才会写入。"
 		"计划标签可叠加：STREAM=取消 NeverStream/法线图归组，MIP=补 mip 链，POW2=补成 2 的幂，COMP=改默认压缩（PC 走 DXT，Android 走 ASTC）。");
+
+	if (IConsoleVariable* PoolCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Streaming.PoolSize")))
+	{
+		DefaultPoolText = FString::FromInt(PoolCVar->GetInt());
+	}
+	else
+	{
+		DefaultPoolText = TEXT("1000");
+	}
 
 	ChildSlot
 	[
@@ -339,6 +350,47 @@ TSharedRef<SWidget> SNibsTextureStreamPanel::MakeToolbar()
 			.Text(FText::FromString(TEXT("打开输出目录")))
 			.ToolTipText(FText::FromString(TEXT("打开 Saved/NibsTextureStream，查看 apply_*.jsonl 变更日志")))
 			.OnClicked(this, &SNibsTextureStreamPanel::OnOpenOutputDirClicked)
+		]
+
+		+ SHorizontalBox::Slot()
+		.AutoWidth()
+		.Padding(12.f, 0.f, 2.f, 0.f)
+		.VAlign(VAlign_Center)
+		[
+			SNew(STextBlock)
+			.Text(FText::FromString(TEXT("流送池(MB)")))
+		]
+
+		+ SHorizontalBox::Slot()
+		.AutoWidth()
+		.Padding(0.f, 0.f, 4.f, 0.f)
+		.VAlign(VAlign_Center)
+		[
+			SNew(SBox)
+			.WidthOverride(72.f)
+			[
+				SAssignNew(PoolSizeBox, SEditableTextBox)
+				.Text(FText::FromString(DefaultPoolText))
+			]
+		]
+
+		+ SHorizontalBox::Slot()
+		.AutoWidth()
+		.Padding(0.f, 0.f, 4.f, 0.f)
+		[
+			SNew(SButton)
+			.Text(FText::FromString(TEXT("应用池上限")))
+			.ToolTipText(FText::FromString(TEXT("设置 r.Streaming.PoolSize，仅当前编辑器会话生效；建议 Quest 目标用 512")))
+			.OnClicked(this, &SNibsTextureStreamPanel::OnApplyPoolClicked)
+		]
+
+		+ SHorizontalBox::Slot()
+		.AutoWidth()
+		[
+			SNew(SButton)
+			.Text(FText::FromString(TEXT("恢复默认")))
+			.ToolTipText(FText::FromString(TEXT("恢复面板打开时读到的池上限")))
+			.OnClicked(this, &SNibsTextureStreamPanel::OnRestorePoolClicked)
 		];
 }
 
@@ -523,6 +575,42 @@ FReply SNibsTextureStreamPanel::OnRevertClicked()
 FReply SNibsTextureStreamPanel::OnOpenOutputDirClicked()
 {
 	FPlatformProcess::ExploreFolder(*NibsTextureStream::OutputDir());
+	return FReply::Handled();
+}
+
+FReply SNibsTextureStreamPanel::OnApplyPoolClicked()
+{
+	const FString Text = PoolSizeBox.IsValid() ? PoolSizeBox->GetText().ToString().TrimStartAndEnd() : FString();
+	const int32 Requested = FCString::Atoi(*Text);
+	const int32 Clamped = FMath::Clamp(Requested, 64, 8192);
+
+	if (IConsoleVariable* PoolCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Streaming.PoolSize")))
+	{
+		PoolCVar->Set(Clamped, ECVF_SetByCode);
+		StatusMessage = FString::Printf(
+			TEXT("已设置 r.Streaming.PoolSize = %d MB（仅当前会话）。观察 stat streaming 的 Cached Mips 是否开始下降。"),
+			Clamped);
+		UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS] 流送池上限设为 %d MB"), Clamped);
+	}
+	else
+	{
+		StatusMessage = TEXT("未找到 r.Streaming.PoolSize，设置失败。");
+	}
+	return FReply::Handled();
+}
+
+FReply SNibsTextureStreamPanel::OnRestorePoolClicked()
+{
+	const int32 DefaultValue = FCString::Atoi(*DefaultPoolText);
+	if (IConsoleVariable* PoolCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Streaming.PoolSize")))
+	{
+		PoolCVar->Set(DefaultValue, ECVF_SetByCode);
+		if (PoolSizeBox.IsValid())
+		{
+			PoolSizeBox->SetText(FText::FromString(DefaultPoolText));
+		}
+		StatusMessage = FString::Printf(TEXT("流送池上限已恢复为 %d MB"), DefaultValue);
+	}
 	return FReply::Handled();
 }
 

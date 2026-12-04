@@ -35,6 +35,8 @@ private:
 	FReply OnApplyClicked();
 	FReply OnRevertClicked();
 	FReply OnOpenOutputDirClicked();
+	FReply OnApplyPoolClicked();
+	FReply OnRestorePoolClicked();
 
 	enum class EScanMode : uint8 { Level, Selection, Project };
 	void RunScan(EScanMode Mode);
@@ -49,6 +51,10 @@ private:
 	TSharedPtr<SListView<TSharedPtr<FNibsTextureRow>>> RowListView;
 	FString StatusMessage;
 	int32 LastScanned = 0;
+
+	/** 流送池上限输入框（MB，仅当前会话生效） */
+	TSharedPtr<class SEditableTextBox> PoolSizeBox;
+	FString DefaultPoolText;
 };
 
 #endif // WITH_EDITOR
