@@ -837,6 +837,15 @@ def run_profile_audit():
     )
     unreal.log("[NibsTS] 流送池口径：%s" % "，".join("%s=%s" % item for item in PROFILE_CVARS))
 
+    # 对比当前环境实际生效值，用于判断设备档有没有被套用
+    for name, expected in PROFILE_CVARS:
+        try:
+            actual = unreal.SystemLibrary.get_console_variable_int_value(name)
+        except Exception:
+            continue
+        state = "已生效" if str(actual) == str(expected) else "未生效"
+        unreal.log("[NibsTS]   实际 %s = %s（目标 %s，%s）" % (name, actual, expected, state))
+
 
 def run_profile_apply():
     """写入设备档的 [Android DeviceProfile] 流送上限，写入前备份整份文件。"""
