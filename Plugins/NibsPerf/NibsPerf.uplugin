@@ -1,0 +1,24 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "NibsPerf",
+	"Description": "NIBS Quest 3 运行时性能面板与 CSV 留档（插件 B2，阶段一）",
+	"Category": "Performance",
+	"CreatedBy": "NIBS",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "NibsPerf",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}
