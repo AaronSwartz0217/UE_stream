@@ -115,6 +115,21 @@ namespace
 			|| Name == TEXT("PF_R32G32B32A32_FLOAT");
 	}
 
+	/**
+	 * HDR / 遮罩 / 位移 / 灰度等专用压缩设置：像素即使未压缩也不能直接改 Default，
+	 * 否则会改变数据语义或破坏 HDR。此类项只提示，不自动写 CompressionSettings。
+	 */
+	bool IsSpecialCompressionKey(const FString& CompKey)
+	{
+		return CompKey == TEXT("TCHDR")
+			|| CompKey == TEXT("TCHDRCOMPRESSED")
+			|| CompKey == TEXT("TCVECTORDISPLACEMENTMAP")
+			|| CompKey == TEXT("TCMASKS")
+			|| CompKey == TEXT("TCGRAYSCALE")
+			|| CompKey == TEXT("TCALPHA")
+			|| CompKey == TEXT("TCDISPLACEMENTMAP");
+	}
+
 	/** 逐条对应 Python 工具 texture_stream._evaluate 的判定顺序。 */
 	FPlanResult EvaluatePlan(
 		const FString& Path,
@@ -163,6 +178,15 @@ namespace
 			return Result;
 		}
 
+		// 仅 1 级 mip 且 MipGen 已从纹理组生成时，改属性无法补出 mip 链；
+		// 这类贴图必须缩尺寸或重导源图，不能当作「可一键修复」列出。
+		if (NumMips == 1 && MipKey != TEXT("TMGSNOMIPMAPS") && bPow2)
+		{
+			Result.Skip = TEXT("SKIP_NEEDS_REIMPORT");
+			Result.Reasons.Add(TEXT("仅 1 级 mip 且 MipGen 已从纹理组生成，改属性无法补 mip；需缩尺寸或重导源图"));
+			return Result;
+		}
+
 		if (CompKey.StartsWith(TEXT("TCNORMALMAP")) && LodKey == TEXT("TEXTUREGROUPWORLD"))
 		{
 			Result.TargetLodGroup = TEXT("TEXTUREGROUP_WORLDNORMALMAP");
@@ -199,8 +223,10 @@ namespace
 				TEXT("尺寸 %dx%d 非 2 的幂；执行设 PadToPowerOfTwo（补边后像素变多，建议同时降尺寸或改压缩）"), SizeX, SizeY));
 		}
 
-		// 4) 未压缩像素格式
-		if (bUncompressedFormat)
+		// 4) 未压缩像素格式：只对可安全改 Default 的压缩设置生效。
+		// HDR / 遮罩 / 位移 / 灰度等设置改 Default 会破坏数据，留给人工处理。
+		const bool bSpecialCompression = IsSpecialCompressionKey(CompKey);
+		if (bUncompressedFormat && !bSpecialCompression && CompKey != TEXT("TCDEFAULT"))
 		{
 			Result.Fixes.Add(TEXT("COMP"));
 			Result.Reasons.Add(TEXT("未压缩像素格式（B8G8R8A8 / FloatRGBA 等）；执行改 Compression=Default（PC 走 DXT，Android 走 ASTC）"));
@@ -208,8 +234,16 @@ namespace
 
 		if (Result.Fixes.Num() == 0)
 		{
-			Result.Skip = TEXT("SKIP_NOOP");
-			Result.Reasons.Add(TEXT("已是可流送状态且无需修复"));
+			if (bUncompressedFormat)
+			{
+				Result.Skip = TEXT("SKIP_UNCOMPRESSED_NO_FIX");
+				Result.Reasons.Add(TEXT("像素格式未压缩，但当前压缩设置不宜自动改 Default（HDR/遮罩/位移或已是 Default）；需人工确认"));
+			}
+			else
+			{
+				Result.Skip = TEXT("SKIP_NOOP");
+				Result.Reasons.Add(TEXT("已是可流送状态且无需修复"));
+			}
 		}
 		return Result;
 	}

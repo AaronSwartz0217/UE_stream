@@ -43,6 +43,7 @@ TOOL_VERSION = "1.0"
 OUTPUT_DIR_NAME = "NibsTextureStream"
 MIN_STREAM_SIZE = 256
 REPORT_FIELDS = [
+    "level",
     "asset_path",
     "asset_name",
     "source",
@@ -72,6 +73,9 @@ PROTECTED_GROUPS = {
     "TEXTUREGROUPPIXELS2D",
     "TEXTUREGROUP8BITDATA",
     "TEXTUREGROUP16BITDATA",
+    "TEXTUREGROUPCOLORLOOKUPTABLE",
+    "TEXTUREGROUPHIERARCHICALLOD",
+    "TEXTUREGROUPBOKEH",
 }
 
 APPROVE_VALUES = {"1", "y", "yes", "true", "是"}
@@ -79,10 +83,16 @@ MODE_LABELS = {"level": "当前关卡", "selection": "选中资产"}
 
 
 def _enum_key(value):
-    """把 UE 枚举值压成大写字母数字串，例如 TextureGroup.TEXTUREGROUP_WORLD -> TEXTUREGROUPWORLD。"""
+    """把 UE 枚举值压成大写字母数字串，例如 TextureGroup.TEXTUREGROUP_WORLD -> TEXTUREGROUPWORLD。
+
+    UE Python 的枚举字符串通常带数值后缀（如 "TextureGroup.TEXTUREGROUP_WORLD: 0"），
+    必须只取冒号前的名字；否则会得到 TEXTUREGROUPWORLD0，导致保护组、NoMipmaps
+    与法线图归组等比较全部失配。
+    """
     text = str(value)
     if "." in text:
         text = text.split(".")[-1]
+    text = text.split(":")[0]
     return "".join(ch for ch in text.upper() if ch.isalnum())
 
 
@@ -108,6 +118,48 @@ def _texture_group_members():
         value = getattr(unreal.TextureGroup, attr)
         members[_enum_key(value)] = value
     return members
+
+
+def _enum_members(enum_type):
+    """返回任意 UE 枚举的 {规范化键: 成员}，供回退时按日志字符串还原字段。"""
+    members = {}
+    for attr in dir(enum_type):
+        if attr.startswith("_"):
+            continue
+        try:
+            value = getattr(enum_type, attr)
+        except Exception:
+            continue
+        key = _enum_key(value)
+        if key and key != "VALUE":
+            members[key] = value
+    return members
+
+
+def _lookup_member(members, key):
+    """按规范化键查枚举成员；兼容旧日志里带数值后缀的键（TCDEFAULT0）。"""
+    key = "".join(ch for ch in str(key).upper() if ch.isalnum())
+    if key in members:
+        return members[key]
+    stripped = key.rstrip("0123456789")
+    return members.get(stripped)
+
+
+def _current_level_name():
+    """当前编辑关卡的短名，用于与 F-02 运行时 CSV 的 level 列对齐。"""
+    try:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        if world is not None:
+            return world.get_name()
+    except Exception:
+        pass
+    try:
+        world = unreal.EditorLevelLibrary.get_editor_world()
+        if world is not None:
+            return world.get_name()
+    except Exception:
+        pass
+    return ""
 
 
 def _output_dir():
@@ -372,18 +424,20 @@ def _evaluate(path, lod_key, mip_key, comp_key, sx, sy, never_stream, is_vt, for
         return "SKIP_ENGINE", "", "非 /Game/ 内容，不处理", streams_now
     if is_vt:
         return "SKIP_VT", "", "已开启 VirtualTextureStreaming", streams_now
+    if comp_key in ("TCUSERINTERFACE2D", "TCEDITORICON"):
+        return "SKIP_UI", "", "压缩设置为 UI 用途（TC_UserInterface2D / TC_EditorIcon），不参与场景流送", streams_now
     if lod_key in PROTECTED_GROUPS:
         return "SKIP_PROTECTED", "", "LOD 组 %s 不允许流送或不应改动" % lod_key, streams_now
     if min(sx, sy) < MIN_STREAM_SIZE:
         return "SKIP_SMALL", "", "尺寸 %dx%d 小于 %d，流送无收益" % (sx, sy, MIN_STREAM_SIZE), streams_now
-    if mip_key == "TMGSNOMIPMAPS":
-        return "FIX_MIP", "", "MipGenSettings = TMGS_NoMipmaps，无 mip 无法流送；apply 改为 TMGS_FromTextureGroup（会重编贴图）", streams_now
-    if not pow2 and not forced_pow2:
-        return "FIX_POW2", "", "源图 %dx%d 非 2 的幂；apply 设 PowerOfTwoMode = PadToPowerOfTwo（会重编贴图并改变像素排布）" % (sx, sy), streams_now
-
     target = ""
     if comp_key.startswith("TCNORMALMAP") and lod_key == "TEXTUREGROUPWORLD":
         target = "TEXTUREGROUP_WORLDNORMALMAP"
+
+    if mip_key == "TMGSNOMIPMAPS":
+        return "FIX_MIP", target, "MipGenSettings = TMGS_NoMipmaps，无 mip 无法流送；apply 改为 TMGS_FromTextureGroup（会重编贴图）", streams_now
+    if not pow2 and not forced_pow2:
+        return "FIX_POW2", target, "源图 %dx%d 非 2 的幂；apply 设 PowerOfTwoMode = PadToPowerOfTwo（会重编贴图并改变像素排布）" % (sx, sy), streams_now
 
     if not never_stream and not target:
         return "SKIP_NOOP", "", "已是可流送状态，无需改动", streams_now
@@ -431,13 +485,14 @@ def _build_row(tex, source):
         ref_text = ";".join(sorted(refs)[:5])
 
     return {
+        "level": "",
         "asset_path": path,
         "asset_name": tex.get_name(),
         "source": source,
         "current_lod_group": lod_key,
         "target_lod_group": target_key,
         "never_stream_before": int(never_stream),
-        "never_stream_after": 0 if plan == "APPLY" else int(never_stream),
+        "never_stream_after": 0 if plan in ("APPLY", "FIX_MIP", "FIX_POW2") else int(never_stream),
         "size_x": sx,
         "size_y": sy,
         "mip0_mb_raw": round(sx * sy * 4 / 1048576.0, 3),
@@ -482,10 +537,13 @@ def run_audit(csv_path=None, mode="selection"):
         return None
 
     unreal.log("[NibsTS] 开始审计 %d 张贴图（范围：%s，工具版本 %s）" % (len(targets), label, TOOL_VERSION))
+    level_name = _current_level_name()
     rows = []
     for index, (tex, source) in enumerate(targets, start=1):
         try:
-            rows.append(_build_row(tex, source))
+            row = _build_row(tex, source)
+            row["level"] = level_name
+            rows.append(row)
         except Exception as exc:
             unreal.log_error("[NibsTS] 审计失败 %s：%s" % (_package_path(tex), exc))
         if index % 50 == 0:
@@ -696,6 +754,15 @@ def run_revert(changelog_path=None, dry_run=False):
         return
 
     groups = _texture_group_members()
+    enum_fields = {
+        "MipGenSettings": ("mip_gen_settings", _enum_members(unreal.TextureMipGenSettings), "MipGen"),
+        "PowerOfTwoMode": ("power_of_two_mode", _enum_members(unreal.TexturePowerOfTwoSetting), "PowerOfTwoMode"),
+        "CompressionSettings": (
+            "compression_settings",
+            _enum_members(unreal.TextureCompressionSettings),
+            "CompressionSettings",
+        ),
+    }
     unreal.log("[NibsTS]%s回退来源：%s，共 %d 条字段记录" % ("[预览] " if dry_run else "", path, len(rows)))
 
     output = None
@@ -729,20 +796,34 @@ def run_revert(changelog_path=None, dry_run=False):
                         continue
                     asset.set_editor_property("never_stream", target_value)
                 elif field == "LODGroup":
-                    key = "".join(ch for ch in str(before).upper() if ch.isalnum())
-                    member = groups.get(key)
+                    member = _lookup_member(groups, before)
                     if member is None:
                         raise RuntimeError("无法解析 LOD 组：%s" % before)
+                    target_value = _enum_key(member)
                     current_value = _enum_key(asset.get_editor_property("lod_group"))
-                    if current_value == key:
+                    if current_value == target_value:
                         skipped += 1
                         continue
                     if dry_run:
-                        unreal.log("[NibsTS][预览] %s LODGroup %s -> %s" % (asset_path, current_value, key))
+                        unreal.log("[NibsTS][预览] %s LODGroup %s -> %s" % (asset_path, current_value, target_value))
                         restored += 1
                         continue
                     asset.set_editor_property("lod_group", member)
-                    target_value = key
+                elif field in enum_fields:
+                    prop_name, members, label = enum_fields[field]
+                    member = _lookup_member(members, before)
+                    if member is None:
+                        raise RuntimeError("无法解析 %s：%s" % (label, before))
+                    target_value = _enum_key(member)
+                    current_value = _enum_key(asset.get_editor_property(prop_name))
+                    if current_value == target_value:
+                        skipped += 1
+                        continue
+                    if dry_run:
+                        unreal.log("[NibsTS][预览] %s %s %s -> %s" % (asset_path, field, current_value, target_value))
+                        restored += 1
+                        continue
+                    asset.set_editor_property(prop_name, member)
                 else:
                     raise RuntimeError("未知字段：%s" % field)
 
@@ -792,14 +873,15 @@ def run_revert(changelog_path=None, dry_run=False):
 PROFILE_MARKER_BEGIN = "; >>> NIBS-T03 BEGIN"
 PROFILE_MARKER_END = "; <<< NIBS-T03 END"
 
-# 90Hz 目标下的初始口径：只降 mip 上限，池大小保持引擎自动，便于单独观察降 mip 的效果
+# 90Hz 目标下的初始口径：只降 mip 上限；MinMagFilter 必须沿用引擎默认，
+# 否则会顺带改变过滤质量（Effects 默认 linear，其余默认 aniso）。
 PROFILE_GROUPS = [
-    ("TEXTUREGROUP_World", 2048),
-    ("TEXTUREGROUP_WorldNormalMap", 1024),
-    ("TEXTUREGROUP_WorldSpecular", 1024),
-    ("TEXTUREGROUP_Character", 1024),
-    ("TEXTUREGROUP_Effects", 512),
-    ("TEXTUREGROUP_Skybox", 2048),
+    ("TEXTUREGROUP_World", 2048, "aniso"),
+    ("TEXTUREGROUP_WorldNormalMap", 1024, "aniso"),
+    ("TEXTUREGROUP_WorldSpecular", 1024, "aniso"),
+    ("TEXTUREGROUP_Character", 1024, "aniso"),
+    ("TEXTUREGROUP_Effects", 512, "linear"),
+    ("TEXTUREGROUP_Skybox", 2048, "aniso"),
 ]
 
 # 流送池：Quest 3 为 8GB 统一内存，512MB 为保守值；LimitPoolSizeToVRAM 防止超出实际可用显存
@@ -817,10 +899,10 @@ def _profile_path():
 
 def _build_profile_block():
     lines = [PROFILE_MARKER_BEGIN, "[Android DeviceProfile]"]
-    for group, max_lod in PROFILE_GROUPS:
+    for group, max_lod, minmag in PROFILE_GROUPS:
         lines.append(
             "+TextureLODGroups=(Group=%s,MinLODSize=1,MaxLODSize=%d,LODBias=0,"
-            "MinMagFilter=aniso,MipFilter=point,MipGenSettings=TMGS_SimpleAverage)" % (group, max_lod)
+            "MinMagFilter=%s,MipFilter=point,MipGenSettings=TMGS_SimpleAverage)" % (group, max_lod, minmag)
         )
     for name, value in PROFILE_CVARS:
         lines.append("+CVars=%s=%s" % (name, value))
@@ -860,7 +942,9 @@ def run_profile_audit():
                 unreal.log("[NibsTS]   %s" % line)
     unreal.log(
         "[NibsTS] 目标口径：%s"
-        % "，".join("%s=%d" % (group.replace("TEXTUREGROUP_", ""), lod) for group, lod in PROFILE_GROUPS)
+        % "，".join(
+            "%s=%d" % (group.replace("TEXTUREGROUP_", ""), lod) for group, lod, _ in PROFILE_GROUPS
+        )
     )
     unreal.log("[NibsTS] 流送池口径：%s" % "，".join("%s=%s" % item for item in PROFILE_CVARS))
 

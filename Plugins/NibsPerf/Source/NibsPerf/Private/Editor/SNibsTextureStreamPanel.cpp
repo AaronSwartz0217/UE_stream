@@ -317,7 +317,7 @@ TSharedRef<SWidget> SNibsTextureStreamPanel::MakeToolbar()
 		[
 			SNew(SButton)
 			.Text(FText::FromString(TEXT("只选 STREAM")))
-			.ToolTipText(FText::FromString(TEXT("只勾选「取消 NeverStream / 法线图归组」这类不改压缩、不补 mip 的项")))
+			.ToolTipText(FText::FromString(TEXT("只勾选「仅需 STREAM」的项；这些项不会重编压缩或 mip，勾选执行不会影响外观")))
 			.OnClicked(this, &SNibsTextureStreamPanel::OnSelectApplyOnlyClicked)
 		]
 
@@ -429,6 +429,15 @@ void SNibsTextureStreamPanel::RunScan(EScanMode Mode)
 	const double ElapsedSeconds = FPlatformTime::Seconds() - StartSeconds;
 
 	LastScanned = Summary.Scanned;
+	FString SkippedText;
+	for (const TPair<FString, int32>& Pair : Summary.SkippedByPlan)
+	{
+		if (!SkippedText.IsEmpty())
+		{
+			SkippedText += TEXT("，");
+		}
+		SkippedText += FString::Printf(TEXT("%s %d"), *Pair.Key, Pair.Value);
+	}
 	for (const FString& Note : Summary.Notes)
 	{
 		UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS] %s"), *Note);
@@ -453,6 +462,10 @@ void SNibsTextureStreamPanel::RunScan(EScanMode Mode)
 	StatusMessage = FString::Printf(
 		TEXT("检测完成：扫到 %d 张贴图，可处理 %d 项，用时 %.1f 秒。勾选后点「执行勾选」写入，未勾选项不会改动。"),
 		Summary.Scanned, Summary.Actionable, ElapsedSeconds);
+	if (!SkippedText.IsEmpty())
+	{
+		StatusMessage += FString::Printf(TEXT(" 排除：%s。"), *SkippedText);
+	}
 }
 
 FReply SNibsTextureStreamPanel::OnScanLevelClicked()
@@ -511,7 +524,9 @@ FReply SNibsTextureStreamPanel::OnSelectApplyOnlyClicked()
 	{
 		if (Row.IsValid())
 		{
-			Row->bChecked = Row->HasFix(TEXT("STREAM"));
+			// 只勾「纯 STREAM」行：若该行还带 MIP/POW2/COMP，
+			// ApplyChecked 会一次写入全部字段，届时就不再是「不改外观」。
+			Row->bChecked = Row->Fixes.Num() == 1 && Row->HasFix(TEXT("STREAM"));
 		}
 	}
 	if (RowListView.IsValid())

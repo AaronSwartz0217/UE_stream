@@ -27,7 +27,7 @@ ENTRIES = [
     (
         "NibsTextureStreamApply",
         "3. 按白名单应用（写入资产）",
-        "读取最新审计报告中 approve=1 的行，取消 NeverStream 并归正 LODGroup，然后保存资产",
+        "读取最新审计报告中 approve=1 的行，按 plan 写入 NeverStream / LODGroup / MipGen / PowerOfTwoMode，然后保存资产",
         RELOAD + "_ts.run_apply()",
     ),
     (
@@ -45,7 +45,7 @@ ENTRIES = [
     (
         "NibsTextureStreamRevert",
         "6. 回退：执行（还原改前值）",
-        "按最近一次变更日志把 NeverStream 与 LODGroup 还原为改前值，并写入回退日志",
+        "按最近一次变更日志还原 NeverStream / LODGroup / MipGenSettings / PowerOfTwoMode / CompressionSettings，并写入回退日志",
         RELOAD + "_ts.run_revert()",
     ),
     (
