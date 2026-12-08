@@ -1,9 +1,9 @@
 {
 	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "0.1.0",
+	"Version": 2,
+	"VersionName": "0.2.0",
 	"FriendlyName": "NibsPerf",
-	"Description": "NIBS Quest 3 运行时性能面板与 CSV 留档（插件 B2，阶段一）",
+	"Description": "NIBS Quest 3 运行时性能面板与 CSV 留档，内置 T-03 纹理流送审计/批处理编辑器面板。",
 	"Category": "Performance",
 	"CreatedBy": "NIBS",
 	"CreatedByURL": "",

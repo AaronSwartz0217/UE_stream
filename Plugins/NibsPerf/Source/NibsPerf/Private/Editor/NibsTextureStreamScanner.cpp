@@ -26,16 +26,20 @@
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopedSlowTask.h"
 #include "Modules/ModuleManager.h"
 #include "NibsPerfLog.h"
 #include "PixelFormat.h"
 #include "RHI.h"
+#include "ScopedTransaction.h"
 #include "Selection.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Subsystems/EditorAssetSubsystem.h"
 #include "UObject/UObjectIterator.h"
+
+#define LOCTEXT_NAMESPACE "NibsTextureStream"
 
 namespace
 {
@@ -59,10 +63,9 @@ namespace
 		return Keys;
 	}
 
-	/** 枚举值压成大写字母数字串：TEXTUREGROUP_World -> TEXTUREGROUPWORLD。 */
-	FString EnumKey(const UEnum* Enum, int64 Value)
+	/** 枚举名压成大写字母数字串：TEXTUREGROUP_World -> TEXTUREGROUPWORLD。 */
+	FString NormalizeKey(const FString& Name)
 	{
-		const FString Name = Enum ? Enum->GetNameStringByValue(Value) : FString();
 		FString Key;
 		Key.Reserve(Name.Len());
 		for (int32 Index = 0; Index < Name.Len(); ++Index)
@@ -74,6 +77,12 @@ namespace
 			}
 		}
 		return Key;
+	}
+
+	FString EnumKey(const UEnum* Enum, int64 Value)
+	{
+		const FString Name = Enum ? Enum->GetNameStringByValue(Value) : FString();
+		return NormalizeKey(Name);
 	}
 
 	FString GroupKey(TextureGroup Group)
@@ -94,9 +103,11 @@ namespace
 	struct FPlanResult
 	{
 		FString Skip;           // 非空表示不进表（SKIP_ENGINE / SKIP_UI …）
-		TArray<FString> Fixes;  // STREAM / MIP / POW2 / COMP，可同时命中多项
+		TArray<FString> Fixes;  // STREAM / GROUP / MIP / RESIZE / COMP，可同时命中多项
 		TArray<FString> Reasons;
 		FString TargetLodGroup;
+		int32 SuggestedX = 0;   // 逼近压缩目标；0 表示不需要
+		int32 SuggestedY = 0;
 	};
 
 	/** 常驻显存的未压缩像素格式：移动端应改走 ASTC。 */
@@ -130,7 +141,16 @@ namespace
 			|| CompKey == TEXT("TCDISPLACEMENTMAP");
 	}
 
-	/** 逐条对应 Python 工具 texture_stream._evaluate 的判定顺序。 */
+	/**
+	 * 逐条对应 Python 工具 texture_stream._evaluate 的判定顺序。
+	 *
+	 * 修复项拆分：
+	 *   STREAM  NeverStream 1 -> 0（安全，不重编）
+	 *   GROUP   法线图 World -> WorldNormalMap（会重编）
+	 *   MIP     MipGenSettings -> FromTextureGroup（会重编）
+	 *   RESIZE  非 2 的幂 -> 最近 2 的幂（逼近压缩，会重编）
+	 *   COMP    未压缩像素格式 -> Default（会重编）
+	 */
 	FPlanResult EvaluatePlan(
 		const FString& Path,
 		const FString& LodKey,
@@ -145,6 +165,7 @@ namespace
 		bool bUncompressedFormat)
 	{
 		const bool bPow2 = IsPowerOfTwo(SizeX) && IsPowerOfTwo(SizeY);
+		const int32 CapMaxLOD = NibsTextureStreamCaps::MaxLODSizeForGroup(LodKey);
 
 		FPlanResult Result;
 		if (!Path.StartsWith(TEXT("/Game/")))
@@ -178,8 +199,9 @@ namespace
 			return Result;
 		}
 
-		// 仅 1 级 mip 且 MipGen 已从纹理组生成时，改属性无法补出 mip 链；
+		// 仅 1 级 mip 且尺寸已是 2 的幂、MipGen 已从纹理组生成时，改属性无法补出 mip 链；
 		// 这类贴图必须缩尺寸或重导源图，不能当作「可一键修复」列出。
+		// 非 2 的幂的 1 级 mip 可以走「逼近压缩」重建，重建后会重新生成 mip。
 		if (NumMips == 1 && MipKey != TEXT("TMGSNOMIPMAPS") && bPow2)
 		{
 			Result.Skip = TEXT("SKIP_NEEDS_REIMPORT");
@@ -192,44 +214,70 @@ namespace
 			Result.TargetLodGroup = TEXT("TEXTUREGROUP_WORLDNORMALMAP");
 		}
 
-		// 1) 流送状态：NeverStream 或法线图归组
-		if (bNeverStream || !Result.TargetLodGroup.IsEmpty())
+		const bool bNeedsResize = !bPow2 && !bForcedPow2;
+
+		// 1) 流送状态：取消 NeverStream（安全项，不重编）。
+		//    非 2 的幂贴图不能单独取消：引擎 ValidateSettingsAfterImportOrEdit 会强制改回 1，
+		//    必须和「逼近压缩」一起写入，让 PowerOfTwoMode 先成立。
+		if (bNeverStream && !bNeedsResize)
 		{
 			Result.Fixes.Add(TEXT("STREAM"));
-			if (bNeverStream)
+			Result.Reasons.Add(TEXT("NeverStream=1：整张贴图常驻显存；安全项，不重编贴图"));
+		}
+
+		// 2) 法线图归组：单独成项，避免一键 STREAM 顺带重编
+		if (!Result.TargetLodGroup.IsEmpty())
+		{
+			Result.Fixes.Add(TEXT("GROUP"));
+			Result.Reasons.Add(FString::Printf(
+				TEXT("法线图归组 %s -> %s（会重编贴图，可能影响采样）"), *LodKey, *Result.TargetLodGroup));
+		}
+
+		// 3) 逼近压缩：非 2 的幂 -> 最近 2 的幂（带设备档上限）
+		if (bNeedsResize)
+		{
+			int32 TargetX = 0;
+			int32 TargetY = 0;
+			if (NibsTextureStreamCaps::ComputeResizeTarget(SizeX, SizeY, CapMaxLOD, TargetX, TargetY))
 			{
-				Result.Reasons.Add(TEXT("NeverStream=1，整张常驻显存"));
-			}
-			if (!Result.TargetLodGroup.IsEmpty())
-			{
-				Result.Reasons.Add(FString::Printf(TEXT("法线图归组 %s -> %s"), *LodKey, *Result.TargetLodGroup));
+				Result.SuggestedX = TargetX;
+				Result.SuggestedY = TargetY;
+				FString ResizeReason = FString::Printf(
+					TEXT("尺寸 %dx%d 非 2 的幂；逼近压缩到 %dx%d（重编贴图，长宽比会变）"),
+					SizeX, SizeY, TargetX, TargetY);
+				if (NumMips <= 1)
+				{
+					ResizeReason += TEXT("；重建后会按 MipGen 生成 mip 链");
+				}
+				if (bNeverStream)
+				{
+					ResizeReason += TEXT("；会一并取消 NeverStream（非 2 的幂下单独取消会被引擎校验还原）");
+				}
+				Result.Fixes.Add(TEXT("RESIZE"));
+				Result.Reasons.Add(ResizeReason);
 			}
 		}
 
-		// 2) 无 mip 链：MipGenSettings=NoMipmaps 或构建结果只有 1 级
-		if (MipKey == TEXT("TMGSNOMIPMAPS") || NumMips <= 1)
+		// 4) 无 mip 链：NoMipmaps 必须改 FromTextureGroup；
+		//    LeaveExistingMips 会阻止缩放，勾选逼近时一并改。
+		if (MipKey == TEXT("TMGSNOMIPMAPS"))
 		{
 			Result.Fixes.Add(TEXT("MIP"));
-			Result.Reasons.Add(MipKey == TEXT("TMGSNOMIPMAPS")
-				? TEXT("MipGenSettings=NoMipmaps，无 mip 链无法流送；执行改为 TMGS_FromTextureGroup（会重编贴图）")
-				: TEXT("NumMips=1，无 mip 链无法流送；执行改为 TMGS_FromTextureGroup（会重编贴图）"));
+			Result.Reasons.Add(TEXT("MipGenSettings=NoMipmaps：无 mip 链无法流送；改为 FromTextureGroup 会重编贴图并生成 mip"));
 		}
-
-		// 3) 非 2 的幂
-		if (!bPow2 && !bForcedPow2)
+		else if (MipKey == TEXT("TMGSLEAVEEXISTINGMIPS") && bNeedsResize)
 		{
-			Result.Fixes.Add(TEXT("POW2"));
-			Result.Reasons.Add(FString::Printf(
-				TEXT("尺寸 %dx%d 非 2 的幂；执行设 PadToPowerOfTwo（补边后像素变多，建议同时降尺寸或改压缩）"), SizeX, SizeY));
+			Result.Fixes.Add(TEXT("MIP"));
+			Result.Reasons.Add(TEXT("MipGenSettings=LeaveExistingMips 会阻止缩放；应用逼近压缩时一并改为 FromTextureGroup"));
 		}
 
-		// 4) 未压缩像素格式：只对可安全改 Default 的压缩设置生效。
+		// 5) 未压缩像素格式：只对可安全改 Default 的压缩设置生效。
 		// HDR / 遮罩 / 位移 / 灰度等设置改 Default 会破坏数据，留给人工处理。
 		const bool bSpecialCompression = IsSpecialCompressionKey(CompKey);
 		if (bUncompressedFormat && !bSpecialCompression && CompKey != TEXT("TCDEFAULT"))
 		{
 			Result.Fixes.Add(TEXT("COMP"));
-			Result.Reasons.Add(TEXT("未压缩像素格式（B8G8R8A8 / FloatRGBA 等）；执行改 Compression=Default（PC 走 DXT，Android 走 ASTC）"));
+			Result.Reasons.Add(TEXT("未压缩像素格式（B8G8R8A8 / FloatRGBA 等）；压缩改为 Default（PC 走 DXT，Android 走 ASTC，会重编）"));
 		}
 
 		if (Result.Fixes.Num() == 0)
@@ -421,7 +469,15 @@ namespace
 		{
 			return 1;
 		}
-		return Row.HasFix(TEXT("POW2")) ? 2 : 3;
+		if (Row.HasFix(TEXT("RESIZE")))
+		{
+			return 2;
+		}
+		if (Row.HasFix(TEXT("COMP")))
+		{
+			return 3;
+		}
+		return 4;
 	}
 
 	void SortRows(TArray<TSharedPtr<FNibsTextureRow>>& Rows)
@@ -438,7 +494,7 @@ namespace
 		});
 	}
 
-	/** 只有 APPLY / FIX_MIP / FIX_POW2 进表，其余只记统计。 */
+	/** 有修复项的才进表，其余只记统计。 */
 	TSharedPtr<FNibsTextureRow> BuildRow(UTexture2D* Texture, const FString& Source, NibsTextureStream::FScanSummary& Summary)
 	{
 		if (!Texture)
@@ -489,7 +545,19 @@ namespace
 		Row->Plan = FString::Join(Plan.Fixes, TEXT("+"));
 		Row->Reason = FString::Join(Plan.Reasons, TEXT("；"));
 		Row->TargetLodGroup = Plan.TargetLodGroup;
+		Row->SuggestedSizeX = Plan.SuggestedX;
+		Row->SuggestedSizeY = Plan.SuggestedY;
+		Row->CapMaxLOD = NibsTextureStreamCaps::MaxLODSizeForGroup(LodKey);
+		Row->bNoMipmaps = MipKey == TEXT("TMGSNOMIPMAPS");
 		Row->Texture = Texture;
+
+		// 默认只打开安全项 STREAM；其余会重编贴图的修复必须人工勾选
+		Row->bFixStream = Row->HasFix(TEXT("STREAM"));
+		Row->bFixGroup = false;
+		Row->bFixMip = false;
+		Row->bFixResize = false;
+		Row->bFixComp = false;
+		Row->bChecked = false;
 
 		TArray<FName> Referencers;
 		FAssetRegistryDependencyOptions Options;
@@ -525,7 +593,7 @@ namespace
 	FString BuildJsonLine(const TSharedRef<FJsonObject>& Object)
 	{
 		FString Line;
-		// 必须用紧凑输出策略：Python 侧回退按「一行一条 JSON」逐行解析
+		// 必须用紧凑输出策略：回退按「一行一条 JSON」逐行解析
 		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
 			TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Line);
 		FJsonSerializer::Serialize(Object, Writer);
@@ -628,48 +696,49 @@ namespace
 	}
 }
 
-FString NibsTextureStream::LatestChangelogPath()
+void NibsTextureStream::ListChangelogs(TArray<FString>& OutPaths)
 {
+	OutPaths.Reset();
+
 	const FString Dir = OutputDir();
 	TArray<FString> Names;
-	IFileManager::Get().FindFiles(Names, *(Dir / TEXT("*.jsonl")), true, false);
+	IFileManager::Get().FindFiles(Names, *(Dir / TEXT("apply_*.jsonl")), true, false);
 
-	FString Best;
-	FDateTime BestTime = FDateTime::MinValue();
+	TArray<TPair<FDateTime, FString>> Found;
 	for (const FString& Name : Names)
 	{
-		if (!Name.StartsWith(TEXT("apply_")) && !Name.StartsWith(TEXT("revert_")))
-		{
-			continue;
-		}
 		const FString Full = Dir / Name;
-		const FDateTime Time = IFileManager::Get().GetTimeStamp(*Full);
-		if (Best.IsEmpty() || Time > BestTime)
-		{
-			Best = Full;
-			BestTime = Time;
-		}
+		Found.Emplace(IFileManager::Get().GetTimeStamp(*Full), Full);
 	}
-	return Best;
+	Found.Sort([](const TPair<FDateTime, FString>& Left, const TPair<FDateTime, FString>& Right)
+	{
+		return Left.Key > Right.Key;
+	});
+	for (const TPair<FDateTime, FString>& Item : Found)
+	{
+		OutPaths.Add(Item.Value);
+	}
 }
 
-bool NibsTextureStream::RevertLatest(
+bool NibsTextureStream::RevertChangelog(
+	const FString& SourcePath,
 	int32& OutRestored,
 	int32& OutSkipped,
 	int32& OutFailed,
 	FString& OutLogPath,
+	bool& bOutCancelled,
 	FString& OutError)
 {
 	OutRestored = 0;
 	OutSkipped = 0;
 	OutFailed = 0;
+	bOutCancelled = false;
 	OutLogPath.Reset();
 	OutError.Reset();
 
-	const FString SourcePath = LatestChangelogPath();
-	if (SourcePath.IsEmpty())
+	if (SourcePath.IsEmpty() || !IFileManager::Get().FileExists(*SourcePath))
 	{
-		OutError = TEXT("找不到可回退的变更日志（Saved/NibsTextureStream/apply_*.jsonl）");
+		OutError = TEXT("找不到所选变更日志（Saved/NibsTextureStream/apply_*.jsonl）");
 		return false;
 	}
 
@@ -687,9 +756,22 @@ bool NibsTextureStream::RevertLatest(
 		ByAsset.FindOrAdd(Record.Asset).Add(Record);
 	}
 
+	const FScopedTransaction Transaction(LOCTEXT("RevertTextureStreamFixes", "NIBS 纹理流送：回退修复"));
+	FScopedSlowTask SlowTask(
+		(float)ByAsset.Num(),
+		LOCTEXT("RevertTextureStreamTask", "NIBS 纹理流送：正在回退所选批次…"));
+	SlowTask.MakeDialog(true);
+
 	FString LogText;
 	for (const TPair<FString, TArray<FRevertRecord>>& Pair : ByAsset)
 	{
+		if (SlowTask.ShouldCancel())
+		{
+			bOutCancelled = true;
+			break;
+		}
+		SlowTask.EnterProgressFrame();
+
 		UTexture2D* Texture = LoadObject<UTexture2D>(nullptr, *Pair.Key);
 		if (!Texture)
 		{
@@ -769,6 +851,7 @@ bool NibsTextureStream::RevertLatest(
 			continue;
 		}
 
+		Texture->Modify();
 		Texture->PreEditChange(nullptr);
 		for (const FRevertPending& Item : Pending)
 		{
@@ -815,9 +898,17 @@ bool NibsTextureStream::RevertLatest(
 		}
 		Texture->PostEditChange();
 		Texture->MarkPackageDirty();
+
+		bool bSaved = false;
 		if (UEditorAssetSubsystem* AssetSubsystem = GEditor ? GEditor->GetEditorSubsystem<UEditorAssetSubsystem>() : nullptr)
 		{
-			AssetSubsystem->SaveLoadedAsset(Texture, true);
+			bSaved = AssetSubsystem->SaveLoadedAsset(Texture, true);
+		}
+		if (!bSaved)
+		{
+			OutFailed += Pending.Num();
+			UE_LOG(LogNibsPerf, Error, TEXT("[NibsTS] 回退保存失败 %s：改动只在内存中"), *Pair.Key);
+			continue;
 		}
 
 		OutRestored += Pending.Num();
@@ -855,7 +946,7 @@ bool NibsTextureStream::RevertLatest(
 
 	UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS] 回退完成：还原 %d，已是原值 %d，失败 %d；来源 %s"),
 		OutRestored, OutSkipped, OutFailed, *SourcePath);
-	if (OutRestored == 0 && OutFailed == 0)
+	if (OutRestored == 0 && OutFailed == 0 && !bOutCancelled)
 	{
 		OutError = FString::Printf(TEXT("日志中的字段已是改前值，无需回退（来源 %s）"), *SourcePath);
 		return false;
@@ -1120,22 +1211,40 @@ void NibsTextureStream::ApplyChecked(
 	int32& OutNoop,
 	int32& OutFailed,
 	FString& OutLogPath,
-	TArray<FString>& OutAppliedPaths)
+	TArray<FString>& OutAppliedPaths,
+	bool& bOutCancelled)
 {
 	OutChanged = 0;
 	OutNoop = 0;
 	OutFailed = 0;
+	bOutCancelled = false;
 	OutAppliedPaths.Reset();
 	OutLogPath.Reset();
 
-	FString LogText;
+	TArray<TSharedPtr<FNibsTextureRow>> Selected;
 	for (const TSharedPtr<FNibsTextureRow>& Row : Rows)
 	{
-		if (!Row.IsValid() || !Row->bChecked)
+		if (Row.IsValid() && Row->bChecked && Row->SelectedFixCount() > 0)
 		{
-			// 未勾选：不写资产、不落日志
-			continue;
+			Selected.Add(Row);
 		}
+	}
+
+	const FScopedTransaction Transaction(LOCTEXT("ApplyTextureStreamFixes", "NIBS 纹理流送：应用修复"));
+	FScopedSlowTask SlowTask(
+		(float)Selected.Num(),
+		LOCTEXT("ApplyTextureStreamTask", "NIBS 纹理流送：正在写入资产…"));
+	SlowTask.MakeDialog(true);
+
+	FString LogText;
+	for (const TSharedPtr<FNibsTextureRow>& Row : Selected)
+	{
+		if (SlowTask.ShouldCancel())
+		{
+			bOutCancelled = true;
+			break;
+		}
+		SlowTask.EnterProgressFrame();
 
 		UTexture2D* Texture = Row->Texture.Get();
 		if (!Texture)
@@ -1156,34 +1265,60 @@ void NibsTextureStream::ApplyChecked(
 		}
 
 		TArray<FFieldChange> Changes;
-		if (Row->HasFix(TEXT("STREAM")))
+		bool bStreamChangeAdded = false;
+		if (Row->bFixStream && Row->HasFix(TEXT("STREAM")) && Texture->NeverStream != 0)
 		{
-			if (Texture->NeverStream != 0)
+			Changes.Add({ TEXT("NeverStream"), TEXT("1"), TEXT("0") });
+			bStreamChangeAdded = true;
+		}
+
+		if (Row->bFixGroup && !Row->TargetLodGroup.IsEmpty())
+		{
+			const FString CurrentGroup = GroupKey((TextureGroup)Texture->LODGroup.GetValue());
+			const FString TargetKey = NormalizeKey(Row->TargetLodGroup);
+			if (CurrentGroup != TargetKey)
+			{
+				Changes.Add({ TEXT("LODGroup"), CurrentGroup, TargetKey });
+			}
+		}
+
+		if (Texture->MipGenSettings.GetValue() != TMGS_FromTextureGroup)
+		{
+			// LeaveExistingMips 会阻止缩放，勾选逼近时必须一并改 mip 生成方式
+			const bool bMipNeededByResize = Row->bFixResize
+				&& Texture->MipGenSettings.GetValue() == TMGS_LeaveExistingMips;
+			if (Row->bFixMip || bMipNeededByResize)
+			{
+				Changes.Add({
+					TEXT("MipGenSettings"),
+					EnumKey(StaticEnum<TextureMipGenSettings>(), (int64)Texture->MipGenSettings.GetValue()),
+					TEXT("TMGSFROMTEXTUREGROUP") });
+			}
+		}
+
+		if (Row->bFixResize && Row->SuggestedSizeX > 0 && Row->SuggestedSizeY > 0)
+		{
+			// 非 2 的幂下单独取消 NeverStream 会被引擎校验还原，必须和缩放一起写
+			if (Texture->NeverStream != 0 && !bStreamChangeAdded)
 			{
 				Changes.Add({ TEXT("NeverStream"), TEXT("1"), TEXT("0") });
+				bStreamChangeAdded = true;
 			}
-			if (!Row->TargetLodGroup.IsEmpty())
+
+			const bool bResizeDiffers =
+				Texture->PowerOfTwoMode.GetValue() != ETexturePowerOfTwoSetting::ResizeToSpecificResolution
+				|| Texture->ResizeDuringBuildX != Row->SuggestedSizeX
+				|| Texture->ResizeDuringBuildY != Row->SuggestedSizeY;
+			if (bResizeDiffers)
 			{
-				const FString CurrentGroup = GroupKey((TextureGroup)Texture->LODGroup.GetValue());
-				const FString TargetKey = Row->TargetLodGroup.Replace(TEXT("_"), TEXT("")).ToUpper();
-				if (CurrentGroup != TargetKey)
-				{
-					Changes.Add({ TEXT("LODGroup"), CurrentGroup, TargetKey });
-				}
+				Changes.Add({
+					TEXT("PowerOfTwoMode"),
+					EnumKey(StaticEnum<ETexturePowerOfTwoSetting::Type>(), (int64)Texture->PowerOfTwoMode.GetValue()),
+					EnumKey(StaticEnum<ETexturePowerOfTwoSetting::Type>(), (int64)ETexturePowerOfTwoSetting::ResizeToSpecificResolution) });
 			}
 		}
-		if (Row->HasFix(TEXT("MIP")) && Texture->MipGenSettings.GetValue() != TMGS_FromTextureGroup)
-		{
-			Changes.Add({
-				TEXT("MipGenSettings"),
-				EnumKey(StaticEnum<TextureMipGenSettings>(), (int64)Texture->MipGenSettings.GetValue()),
-				TEXT("TMGSFROMTEXTUREGROUP") });
-		}
-		if (Row->HasFix(TEXT("POW2")) && Texture->PowerOfTwoMode.GetValue() == ETexturePowerOfTwoSetting::None)
-		{
-			Changes.Add({ TEXT("PowerOfTwoMode"), TEXT("NONE"), TEXT("PADTOPOWEROFTWO") });
-		}
-		if (Row->HasFix(TEXT("COMP")) && Texture->CompressionSettings.GetValue() != TC_Default)
+
+		if (Row->bFixComp && Row->HasFix(TEXT("COMP")) && Texture->CompressionSettings.GetValue() != TC_Default)
 		{
 			Changes.Add({
 				TEXT("CompressionSettings"),
@@ -1197,6 +1332,7 @@ void NibsTextureStream::ApplyChecked(
 			continue;
 		}
 
+		Texture->Modify();
 		Texture->PreEditChange(nullptr);
 		for (const FFieldChange& Change : Changes)
 		{
@@ -1210,11 +1346,17 @@ void NibsTextureStream::ApplyChecked(
 			}
 			else if (Change.Field == TEXT("PowerOfTwoMode"))
 			{
-				Texture->PowerOfTwoMode = ETexturePowerOfTwoSetting::PadToPowerOfTwo;
+				Texture->PowerOfTwoMode = ETexturePowerOfTwoSetting::ResizeToSpecificResolution;
+				Texture->ResizeDuringBuildX = Row->SuggestedSizeX;
+				Texture->ResizeDuringBuildY = Row->SuggestedSizeY;
 			}
 			else if (Change.Field == TEXT("LODGroup"))
 			{
-				Texture->LODGroup = TEXTUREGROUP_WorldNormalMap;
+				TextureGroup Value = TEXTUREGROUP_WorldNormalMap;
+				if (EnumFromKey(NormalizeKey(Row->TargetLodGroup), Value))
+				{
+					Texture->LODGroup = Value;
+				}
 			}
 			else if (Change.Field == TEXT("CompressionSettings"))
 			{
@@ -1223,9 +1365,23 @@ void NibsTextureStream::ApplyChecked(
 		}
 		Texture->PostEditChange();
 		Texture->MarkPackageDirty();
+
+		bool bSaved = false;
 		if (UEditorAssetSubsystem* AssetSubsystem = GEditor ? GEditor->GetEditorSubsystem<UEditorAssetSubsystem>() : nullptr)
 		{
-			AssetSubsystem->SaveLoadedAsset(Texture, true);
+			bSaved = AssetSubsystem->SaveLoadedAsset(Texture, true);
+		}
+		if (!bSaved)
+		{
+			++OutFailed;
+			TSharedRef<FJsonObject> Failed = MakeShared<FJsonObject>();
+			Failed->SetStringField(TEXT("time"), FDateTime::Now().ToIso8601());
+			Failed->SetStringField(TEXT("asset"), Row->AssetPath);
+			Failed->SetStringField(TEXT("result"), TEXT("failed"));
+			Failed->SetStringField(TEXT("error"), TEXT("保存资产失败；改动只在内存中"));
+			LogText += BuildJsonLine(Failed) + LINE_TERMINATOR;
+			UE_LOG(LogNibsPerf, Error, TEXT("[NibsTS] 保存失败 %s：改动只在内存中"), *Row->AssetPath);
+			continue;
 		}
 
 		++OutChanged;
@@ -1239,7 +1395,7 @@ void NibsTextureStream::ApplyChecked(
 			Object->SetStringField(TEXT("field"), Change.Field);
 			if (Change.Field == TEXT("NeverStream"))
 			{
-				// Python 回退里 bool(before) 依赖数值类型
+				// 回退里 bool(before) 依赖数值类型
 				Object->SetNumberField(TEXT("before"), FCString::Atoi(*Change.Before));
 				Object->SetNumberField(TEXT("after"), FCString::Atoi(*Change.After));
 			}
@@ -1247,6 +1403,10 @@ void NibsTextureStream::ApplyChecked(
 			{
 				Object->SetStringField(TEXT("before"), Change.Before);
 				Object->SetStringField(TEXT("after"), Change.After);
+			}
+			if (Change.Field == TEXT("PowerOfTwoMode") && Row->SuggestedSizeX > 0)
+			{
+				Object->SetStringField(TEXT("detail"), Row->SuggestedSizeLabel());
 			}
 			Object->SetStringField(TEXT("result"), TEXT("ok"));
 			LogText += BuildJsonLine(Object) + LINE_TERMINATOR;
@@ -1260,13 +1420,16 @@ void NibsTextureStream::ApplyChecked(
 		OutLogPath = FString::Printf(
 			TEXT("%s/apply_%s.jsonl"), *OutputDir(), *FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
 		FFileHelper::SaveStringToFile(LogText, *OutLogPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
-		UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS] 应用完成：修改 %d，无变化 %d，失败 %d；日志 %s"),
-			OutChanged, OutNoop, OutFailed, *OutLogPath);
+		UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS] 应用完成：修改 %d，无变化 %d，失败 %d%s；日志 %s"),
+			OutChanged, OutNoop, OutFailed, bOutCancelled ? TEXT("，已取消") : TEXT(""), *OutLogPath);
 	}
 	else
 	{
-		UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS] 应用完成：没有需要写入的字段（无变化 %d）"), OutNoop);
+		UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS] 应用完成：没有需要写入的字段（无变化 %d%s）"),
+			OutNoop, bOutCancelled ? TEXT("，已取消") : TEXT(""));
 	}
 }
 
 #endif // WITH_EDITOR
+
+#undef LOCTEXT_NAMESPACE

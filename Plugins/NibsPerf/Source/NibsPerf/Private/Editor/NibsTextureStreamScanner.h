@@ -18,7 +18,7 @@ namespace NibsTextureStream
 		TArray<FString> Notes;
 	};
 
-	/** 输出目录：Saved/NibsTextureStream，与 Python 工具共用。 */
+	/** 输出目录：Saved/NibsTextureStream，与 Python 审计工具共用。 */
 	FString OutputDir();
 
 	/** 扫描当前打开的关卡（Actor -> 组件 -> 材质 -> 贴图）。 */
@@ -31,7 +31,8 @@ namespace NibsTextureStream
 	bool ScanProject(TArray<TSharedPtr<FNibsTextureRow>>& OutRows, FScanSummary& OutSummary, FString& OutError);
 
 	/**
-	 * 写入勾选行。只处理 bChecked == true 的行，未勾选一律不碰。
+	 * 写入勾选行。只有行被勾选、且对应修复项开关打开时才会改字段。
+	 * 默认只有 STREAM（NeverStream 1 -> 0）打开；MIP / GROUP / RESIZE / COMP 需要人工勾选。
 	 * 变更按 Python 工具同格式写入 Saved/NibsTextureStream/apply_<时间戳>.jsonl。
 	 */
 	void ApplyChecked(
@@ -40,21 +41,23 @@ namespace NibsTextureStream
 		int32& OutNoop,
 		int32& OutFailed,
 		FString& OutLogPath,
-		TArray<FString>& OutAppliedPaths);
+		TArray<FString>& OutAppliedPaths,
+		bool& bOutCancelled);
+
+	/** 列出可回退的变更日志（apply_*.jsonl），新的在前。 */
+	void ListChangelogs(TArray<FString>& OutPaths);
 
 	/**
-	 * 回退最近一次变更日志（apply_*.jsonl / revert_*.jsonl）里的字段。
-	 * 回退本身也写 revert_*.jsonl，因此再执行一次等于重做。
+	 * 回退指定变更日志里的字段。回退本身也写 revert_*.jsonl，因此对同一日志再回退一次等于重做。
 	 */
-	bool RevertLatest(
+	bool RevertChangelog(
+		const FString& SourcePath,
 		int32& OutRestored,
 		int32& OutSkipped,
 		int32& OutFailed,
 		FString& OutLogPath,
+		bool& bOutCancelled,
 		FString& OutError);
-
-	/** 最近一次变更日志的完整路径，没有时返回空串。 */
-	FString LatestChangelogPath();
 }
 
 #endif // WITH_EDITOR
