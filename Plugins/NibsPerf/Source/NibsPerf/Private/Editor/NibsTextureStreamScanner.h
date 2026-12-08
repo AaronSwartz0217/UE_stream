@@ -21,6 +21,13 @@ namespace NibsTextureStream
 	/** 输出目录：Saved/NibsTextureStream，与 Python 审计工具共用。 */
 	FString OutputDir();
 
+	/**
+	 * 应用或回退贴图属性后，对当前编辑器关卡执行 Build Texture Streaming。
+	 * 贴图的 NeverStream / mip / 尺寸都会进入组件的流送数据，不重建会与新贴图状态错位。
+	 * 返回可直接拼到状态栏的中文提示。
+	 */
+	FString RebuildCurrentLevelTextureStreaming();
+
 	/** 扫描当前打开的关卡（Actor -> 组件 -> 材质 -> 贴图）。 */
 	bool ScanCurrentLevel(TArray<TSharedPtr<FNibsTextureRow>>& OutRows, FScanSummary& OutSummary, FString& OutError);
 

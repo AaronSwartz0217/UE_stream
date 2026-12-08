@@ -232,7 +232,8 @@ void SNibsTextureStreamPanel::Construct(const FArguments& InArgs)
 	StatusMessage = TEXT(
 		"检测后逐项勾选要执行的修复。默认只开 STREAM（取消 NeverStream，不重编贴图）；"
 		"MIP / 归组 / 逼近 / COMP 会重编贴图，必须逐项勾选并确认原因列的风险。"
-		"「逼近」按最近 2 的幂重设尺寸，例如 3333x4747 -> 4096x4096。");
+		"「逼近」按最近 2 的幂重设尺寸，例如 3333x4747 -> 4096x4096。"
+		"应用或回退后会自动重建当前关卡的纹理流送数据（Build Texture Streaming），与 NIBS 批量 LOD 工具保持一致。");
 
 	if (IConsoleVariable* PoolCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Streaming.PoolSize")))
 	{
@@ -833,6 +834,12 @@ FReply SNibsTextureStreamPanel::OnApplyClicked()
 			TEXT("%s已写入 %d 项，无变化 %d，失败 %d。变更日志：%s（可在下方选择批次回退）"),
 			*CancelText, Changed, Noop, Failed, *FPaths::GetCleanFilename(ChangelogPath));
 
+	// 贴图的 NeverStream / mip / 尺寸都会进入组件流送数据，改完必须重建当前关卡，否则与 LOD 工具的自动重建不对称
+	if (Changed > 0)
+	{
+		StatusMessage += NibsTextureStream::RebuildCurrentLevelTextureStreaming();
+	}
+
 	return FReply::Handled();
 }
 
@@ -867,6 +874,12 @@ FReply SNibsTextureStreamPanel::OnRevertClicked()
 	if (!RevertLog.IsEmpty())
 	{
 		StatusMessage += FString::Printf(TEXT(" 回退日志：%s"), *FPaths::GetCleanFilename(RevertLog));
+	}
+
+	// 回退同样改了贴图属性，需要重建流送，避免与 LOD 工具产出的关卡数据不一致
+	if (Restored > 0)
+	{
+		StatusMessage += NibsTextureStream::RebuildCurrentLevelTextureStreaming();
 	}
 	return FReply::Handled();
 }

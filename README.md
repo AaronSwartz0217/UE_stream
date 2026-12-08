@@ -53,7 +53,7 @@ py "D:/nibs/Content/Python/NibsTools/texture_stream.py" profile_revert
 py "D:/nibs/Content/Python/NibsTools/texture_stream.py" open
 ```
 
-流程：审计报告用于核对 → C++ 面板检测并逐项勾选修复 → 执行 → 在面板「回退批次」选择日志回退。
+流程：审计报告用于核对 → C++ 面板检测并逐项勾选修复 → 执行 → 在面板「回退批次」选择日志回退。应用或回退后，若当前有打开的关卡，面板会自动执行 Build Texture Streaming 重建当前关卡的纹理流送数据，避免与 F06 批量 LOD 的自动重建行为不对称。
 
 ## 判定规则
 
@@ -126,6 +126,8 @@ py "D:/nibs/Content/Python/NibsTools/texture_stream.py" open
 - C++ 面板「回退批次」下拉可选择任意一次 `apply_*.jsonl`，不再只能回退最近一次。
 - 回退本身写 `revert_*.jsonl`，对同一批次再回退一次等于重做。
 - `Saved` 被清空或换机器后回退能力消失；需要保底时把日志与确认后的 CSV 一并入库。
+- 回退后会自动重建当前关卡的纹理流送数据；未打开的关卡需要分别打开后执行 Build Texture Streaming。
+- 用编辑器 Ctrl+Z 撤销应用不会触发自动重建，撤销后需手动执行 Build > Build Texture Streaming。
 
 ## 已知限制
 

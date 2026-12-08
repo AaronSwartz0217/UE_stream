@@ -12,6 +12,7 @@
 #include "ContentBrowserModule.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
+#include "EditorBuildUtils.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
@@ -21,6 +22,7 @@
 #include "EngineUtils.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
+#include "HAL/PlatformTime.h"
 #include "IContentBrowserSingleton.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInterface.h"
@@ -959,6 +961,27 @@ FString NibsTextureStream::OutputDir()
 	const FString Dir = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("NibsTextureStream"));
 	FPlatformFileManager::Get().GetPlatformFile().CreateDirectoryTree(*Dir);
 	return Dir;
+}
+
+FString NibsTextureStream::RebuildCurrentLevelTextureStreaming()
+{
+	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!World)
+	{
+		return TEXT(" 没有已打开的关卡，未重建纹理流送；请打开关卡后执行 Build > Build Texture Streaming。");
+	}
+
+	const double StartSeconds = FPlatformTime::Seconds();
+	const bool bOk = FEditorBuildUtils::EditorBuildTextureStreaming(World);
+	const double ElapsedSeconds = FPlatformTime::Seconds() - StartSeconds;
+
+	const FString Message = FString::Printf(
+		TEXT(" %s当前关卡的纹理流送数据（Build Texture Streaming，%.2f 秒）。关卡已标记修改，请保存关卡；"
+			"其他关卡需分别打开后重建。"),
+		bOk ? TEXT("已重建") : TEXT("重建纹理流送失败或已取消"),
+		ElapsedSeconds);
+	UE_LOG(LogNibsPerf, Log, TEXT("[NibsTS]%s"), *Message);
+	return Message;
 }
 
 bool NibsTextureStream::ScanCurrentLevel(TArray<TSharedPtr<FNibsTextureRow>>& OutRows, FScanSummary& OutSummary, FString& OutError)
