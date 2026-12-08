@@ -781,6 +781,9 @@ def run_revert(changelog_path=None, dry_run=True):
 
 PROFILE_MARKER_BEGIN = "; >>> NIBS-T03 BEGIN"
 PROFILE_MARKER_END = "; <<< NIBS-T03 END"
+SCALABILITY_MARKER_BEGIN = "; >>> NIBS-T03 SCALABILITY BEGIN"
+SCALABILITY_MARKER_END = "; <<< NIBS-T03 SCALABILITY END"
+SCALABILITY_SECTION = "TextureQuality@1"
 
 # 只覆盖 Meta Quest 3：Quest 2 / Quest Pro 及其他 Android 设备继承引擎默认（不限 mip）。
 # MinMagFilter 必须沿用引擎默认，否则会顺带改变过滤质量（Effects 默认 linear，其余默认 aniso）。
@@ -794,10 +797,11 @@ PROFILE_GROUPS = [
     ("TEXTUREGROUP_Skybox", 4096, "aniso"),
 ]
 
-# 流送池：Quest 3 为 8GB 统一内存，512MB 为保守值；LimitPoolSizeToVRAM 防止超出实际可用显存
+# 流送池：Quest 3 为 8GB 统一内存，本轮测试目标 1024MB；
+# r.Streaming.PoolSize 是 ECVF_Scalability 变量，必须同时写 DefaultScalability.ini 才能压过引擎默认的 600。
 PROFILE_CVARS = [
     ("r.TextureStreaming", 1),
-    ("r.Streaming.PoolSize", 512),
+    ("r.Streaming.PoolSize", 1024),
     ("r.Streaming.LimitPoolSizeToVRAM", 1),
 ]
 
@@ -835,6 +839,35 @@ def _strip_profile_block(text):
     if end < 0:
         return text[:begin]
     return text[:begin] + text[end + len(PROFILE_MARKER_END):].lstrip("\r\n")
+
+
+def _scalability_path():
+    config_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_config_dir())
+    return os.path.normpath(os.path.join(config_dir, "DefaultScalability.ini"))
+
+
+def _build_scalability_block():
+    pool_size = dict(PROFILE_CVARS)["r.Streaming.PoolSize"]
+    lines = [
+        SCALABILITY_MARKER_BEGIN,
+        "; NIBS T-03：项目级可扩展性覆盖，优先于引擎 BaseScalability.ini",
+        "; 说明：仅覆盖 TextureQuality@1 的流送池，避免被引擎默认的 600MB 盖掉",
+        "[%s]" % SCALABILITY_SECTION,
+        "r.Streaming.PoolSize=%s" % pool_size,
+        "r.Streaming.LimitPoolSizeToVRAM=1",
+        SCALABILITY_MARKER_END,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _strip_scalability_block(text):
+    begin = text.find(SCALABILITY_MARKER_BEGIN)
+    if begin < 0:
+        return text
+    end = text.find(SCALABILITY_MARKER_END, begin)
+    if end < 0:
+        return text[:begin]
+    return text[:begin] + text[end + len(SCALABILITY_MARKER_END):].lstrip("\r\n")
 
 
 def _read_text(path):
@@ -877,6 +910,15 @@ def run_profile_audit():
         state = "已生效" if str(actual) == str(expected) else "未生效"
         unreal.log("[NibsTS]   实际 %s = %s（目标 %s，%s）" % (name, actual, expected, state))
 
+    scale_path = _scalability_path()
+    scale_text = _read_text(scale_path)
+    if SCALABILITY_MARKER_BEGIN in scale_text:
+        unreal.log("[NibsTS] 项目可扩展性覆盖：%s（已写入，打包后优先于引擎默认值）" % scale_path)
+    else:
+        unreal.log_warning(
+            "[NibsTS] 项目可扩展性覆盖：%s（未写入；真机会被引擎 TextureQuality@1 覆盖）" % scale_path
+        )
+
 
 def run_profile_apply():
     """写入 Meta Quest 3 的流送上限；写入前备份整份文件。"""
@@ -897,20 +939,45 @@ def run_profile_apply():
 
     unreal.log("[NibsTS] 已写入设备档：%s（段落：[%s]）" % (path, PROFILE_SECTION))
     unreal.log("[NibsTS] 备份：%s（仅供人工查看；profile_revert 只按标记段移除，不会整份覆盖）" % backup)
+
+    scale_path = _scalability_path()
+    scale_original = _read_text(scale_path)
+    scale_backup = os.path.join(
+        _output_dir(), "scalability_backup_%s.ini" % datetime.now().strftime("%Y%m%d_%H%M%S")
+    )
+    with open(scale_backup, "w", encoding="utf-8") as stream:
+        stream.write(scale_original)
+
+    scale_base = _strip_scalability_block(scale_original)
+    if scale_base.strip():
+        scale_base = scale_base.rstrip("\r\n") + "\n\n"
+    with open(scale_path, "w", encoding="utf-8") as stream:
+        stream.write(scale_base + _build_scalability_block())
+
+    unreal.log("[NibsTS] 已写入项目可扩展性覆盖：%s（段落：[%s]）" % (scale_path, SCALABILITY_SECTION))
+    unreal.log("[NibsTS] 备份：%s" % scale_backup)
     unreal.log("[NibsTS] 生效范围：cook 后的 Quest 3 包；其他 Android 设备继承引擎默认。")
 
 
 def run_profile_revert():
-    """只移除本工具写入的 NIBS-T03 标记段，不整份覆盖设备档。"""
+    """只移除本工具写入的 NIBS-T03 标记段，不整份覆盖设备档与可扩展性配置。"""
     path = _profile_path()
     text = _read_text(path)
-    if PROFILE_MARKER_BEGIN not in text:
+    if PROFILE_MARKER_BEGIN in text:
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(_strip_profile_block(text))
+        unreal.log("[NibsTS] 已移除设备档中的 NIBS-T03 段落；其余内容保持原样。")
+    else:
         unreal.log_warning("[NibsTS] 设备档里没有 NIBS-T03 段落，无需回退。")
-        return
 
-    with open(path, "w", encoding="utf-8") as stream:
-        stream.write(_strip_profile_block(text))
-    unreal.log("[NibsTS] 已移除设备档中的 NIBS-T03 段落；其余内容保持原样。")
+    scale_path = _scalability_path()
+    scale_text = _read_text(scale_path)
+    if SCALABILITY_MARKER_BEGIN in scale_text:
+        with open(scale_path, "w", encoding="utf-8") as stream:
+            stream.write(_strip_scalability_block(scale_text))
+        unreal.log("[NibsTS] 已移除项目可扩展性覆盖中的 NIBS-T03 段落。")
+    else:
+        unreal.log_warning("[NibsTS] 项目可扩展性覆盖里没有 NIBS-T03 段落，无需回退。")
 
 
 def _editor_world():

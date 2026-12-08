@@ -99,13 +99,14 @@ py "D:/nibs/Content/Python/NibsTools/texture_stream.py" open
 +TextureLODGroups=(Group=TEXTUREGROUP_Effects,MinLODSize=1,MaxLODSize=1024,...)
 +TextureLODGroups=(Group=TEXTUREGROUP_Skybox,MinLODSize=1,MaxLODSize=4096,...)
 +CVars=r.TextureStreaming=1
-+CVars=r.Streaming.PoolSize=512
++CVars=r.Streaming.PoolSize=1024
 +CVars=r.Streaming.LimitPoolSizeToVRAM=1
 ; <<< NIBS-T03 END
 ```
 
-- 写入前把整份文件备份到 `Saved/NibsTextureStream/profile_backup_<时间戳>.ini`（仅供人工查看）。
-- 菜单 9 只移除标记段落，**不会**用备份整份覆盖设备档。
+- 同时写入 `Config/DefaultScalability.ini` 的 `[TextureQuality@1]` 标记段（`r.Streaming.PoolSize=1024`、`r.Streaming.LimitPoolSizeToVRAM=1`）。`r.Streaming.PoolSize` 属于 `ECVF_Scalability`，只写设备档会被引擎 `BaseScalability.ini` 的 600MB 默认值覆盖。
+- 写入前把两份配置分别备份到 `Saved/NibsTextureStream/profile_backup_<时间戳>.ini` 和 `scalability_backup_<时间戳>.ini`（仅供人工查看）。
+- 菜单 9 只移除两处标记段落，**不会**用备份整份覆盖配置。
 - 生效范围是 cook 后的 Quest 3 包；编辑器预览需切换 Preview Device Profile。
 
 ## 产物
