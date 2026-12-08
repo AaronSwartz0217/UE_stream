@@ -53,7 +53,7 @@ py "D:/nibs/Content/Python/NibsTools/texture_stream.py" profile_revert
 py "D:/nibs/Content/Python/NibsTools/texture_stream.py" open
 ```
 
-流程：审计报告用于核对 → C++ 面板检测并逐项勾选修复 → 执行 → 在面板「回退批次」选择日志回退。应用或回退后，若当前有打开的关卡，面板会自动执行 Build Texture Streaming 重建当前关卡的纹理流送数据，避免与 F06 批量 LOD 的自动重建行为不对称。
+流程：审计报告用于核对 → C++ 面板检测并逐项勾选修复 → 执行 → 在面板「回退批次」选择日志回退。应用或回退后，若当前有打开的关卡，面板会自动执行 Build Texture Streaming 重建当前关卡的纹理流送数据，避免与 T-06 批量 LOD 的自动重建行为不对称。
 
 ## 判定规则
 
